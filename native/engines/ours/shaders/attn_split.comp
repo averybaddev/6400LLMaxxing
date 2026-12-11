@@ -1,0 +1,61 @@
+#version 460
+#include "common.glsl"
+layout(constant_id = 0) const uint S = 16;        // position splits
+layout(constant_id = 1) const uint MAXCHUNK = 256; // max ctx / S
+layout(local_size_x = 256) in;
+// Flash-decoding, part 1. Workgroup = (split, KV head); it serves the 4 query heads that share the KV head, so K/V are read once.
+// a0 = q [32][128] f32 (after RoPE), a1 = K cache, a2 = V cache (this layer), a3 = partial O [S][32][128], a4 = partial (max, sum) [S][32],
+// a7 = state, u0 = max ctx.
+shared vec4 qv[4][32];
+shared float sc[4][MAXCHUNK];
+shared vec2 ml[4];
+shared vec2 part[3][4][64];
+void main() {
+  uint kvh = gl_WorkGroupID.x % 8, split = gl_WorkGroupID.x / 8, tid = gl_LocalInvocationID.x;
+  uint n = U32(pc.a7).v[1] + 1, chunk = (n + S - 1) / S, p0 = split * chunk, p1 = min(n, p0 + chunk);
+  F32 O = F32(pc.a3); F32 MLb = F32(pc.a4);
+  if (p0 >= p1) {  // nothing to do for this split (short context): mark it empty
+    if (tid < 4) { MLb.v[(split * 32 + kvh * 4 + tid) * 2] = -1e30; MLb.v[(split * 32 + kvh * 4 + tid) * 2 + 1] = 0.0; }
+    return;
+  }
+  if (tid < 128) qv[tid / 32][tid % 32] = V4(pc.a0).v[(kvh * 4 + tid / 32) * 32 + tid % 32];
+  barrier();
+  // Scores: 16 lanes per position, one 16-byte load each (8 halves), 16 positions in flight per pass.
+  U4 Kc = U4(pc.a1);
+  uint g = tid / 16, l = tid % 16;
+  for (uint p = p0 + g; p < p1; p += 16) {
+    uvec4 u = Kc.v[(kvh * pc.u0 + p) * 16 + l];
+    vec4 k0 = vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y)), k1 = vec4(unpackHalf2x16(u.z), unpackHalf2x16(u.w));
+    vec4 s = vec4(dot(k0, qv[0][2 * l]) + dot(k1, qv[0][2 * l + 1]), dot(k0, qv[1][2 * l]) + dot(k1, qv[1][2 * l + 1]),
+                  dot(k0, qv[2][2 * l]) + dot(k1, qv[2][2 * l + 1]), dot(k0, qv[3][2 * l]) + dot(k1, qv[3][2 * l + 1]));
+    s = subgroupClusteredAdd(s, 16) * 0.08838834764831845;  // 1/sqrt(128)
+    if (l == 0) { sc[0][p - p0] = s.x; sc[1][p - p0] = s.y; sc[2][p - p0] = s.z; sc[3][p - p0] = s.w; }
+  }
+  barrier();
+  // Softmax pieces: wave w handles query head w.
+  uint h = tid / 64, lane = tid % 64, cnt = p1 - p0;
+  float m = -1e30; for (uint i = lane; i < cnt; i += 64) m = max(m, sc[h][i]);
+  m = subgroupMax(m);
+  float sum = 0.0; for (uint i = lane; i < cnt; i += 64) { float e = exp(sc[h][i] - m); sc[h][i] = e; sum += e; }
+  sum = subgroupAdd(sum);
+  if (lane == 0) { ml[h] = vec2(m, sum); MLb.v[(split * 32 + kvh * 4 + h) * 2] = m; MLb.v[(split * 32 + kvh * 4 + h) * 2 + 1] = sum; }
+  barrier();
+  // Weighted V: 64 lanes cover a 128-dim row as half2 pairs; 4 position groups; each V element serves all 4 heads.
+  U32 Vc = U32(pc.a2);
+  uint d2 = tid % 64, pg = tid / 64;
+  vec2 o0 = vec2(0), o1 = vec2(0), o2 = vec2(0), o3 = vec2(0);
+  for (uint p = p0 + pg; p < p1; p += 4) {
+    vec2 vv = unpackHalf2x16(Vc.v[(kvh * pc.u0 + p) * 64 + d2]); uint i = p - p0;
+    o0 += sc[0][i] * vv; o1 += sc[1][i] * vv; o2 += sc[2][i] * vv; o3 += sc[3][i] * vv;
+  }
+  if (pg > 0) { part[pg - 1][0][d2] = o0; part[pg - 1][1][d2] = o1; part[pg - 1][2][d2] = o2; part[pg - 1][3][d2] = o3; }
+  barrier();
+  if (pg == 0) {
+    vec2 r[4] = vec2[4](o0, o1, o2, o3);
+    for (uint hh = 0; hh < 4; hh++) {
+      vec2 t = r[hh] + part[0][hh][d2] + part[1][hh][d2] + part[2][hh][d2];
+      uint base = ((split * 32 + kvh * 4 + hh) * 128) + 2 * d2;
+      O.v[base] = t.x; O.v[base + 1] = t.y;
+    }
+  }
+}

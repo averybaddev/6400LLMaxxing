@@ -1,0 +1,24 @@
+[
+ {
+  "tag": "ours-v1-q4_k_m",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 43.79,
+  "min": 43.79,
+  "max": 43.81,
+  "power_w": 40.18181818181818,
+  "j_per_tok": 0.9174804884273875,
+  "vram_peak_mib": 3013
+ },
+ {
+  "tag": "ours-v1-q4_k_m",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 41.35,
+  "min": 41.35,
+  "max": 41.36,
+  "power_w": 39.52713178294574,
+  "j_per_tok": 0.9559161253433068,
+  "vram_peak_mib": 3013
+ }
+]

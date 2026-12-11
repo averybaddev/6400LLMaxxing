@@ -1,0 +1,17 @@
+#version 460
+#include "common.glsl"
+layout(constant_id = 0) const uint S = 16;
+layout(local_size_x = 128) in;
+// Flash-decoding, part 2: combine the S partial results per query head. a3 = partial O, a4 = partial (max, sum), a5 = out [32][128].
+void main() {
+  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x;
+  F32 O = F32(pc.a3), MLb = F32(pc.a4);
+  float gm = -1e30; for (uint s = 0; s < S; s++) gm = max(gm, MLb.v[(s * 32 + h) * 2]);
+  float num = 0.0, den = 0.0;
+  for (uint s = 0; s < S; s++) {
+    float m = MLb.v[(s * 32 + h) * 2];
+    if (m <= -1e29) continue;  // empty split
+    float w = exp(m - gm); num += w * O.v[(s * 32 + h) * 128 + d]; den += w * MLb.v[(s * 32 + h) * 2 + 1];
+  }
+  F32(pc.a5).v[h * 128 + d] = num / den;
+}
