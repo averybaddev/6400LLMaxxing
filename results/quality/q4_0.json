@@ -1,0 +1,13 @@
+{
+ "tag": "q4_0",
+ "model": null,
+ "reference": "qwen3-4b-2507-f16-wt2-c512-100.kld",
+ "ppl": 10.803398,
+ "ppl_base": 10.565946,
+ "ppl_ratio": 1.022473,
+ "mean_kld": 0.048228,
+ "kld_p99": 0.395873,
+ "max_kld": 4.37496,
+ "rms_dp_pct": 6.622,
+ "same_top_p_pct": 89.929
+}
