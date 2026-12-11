@@ -295,15 +295,26 @@ struct Engine {
       if (c.ks > 1 && (mode != 1 || K % (256 * c.ks))) die(("K split only for add-out kinds with whole blocks: " + k).c_str());
     }
     P["embed"] = pipe("embed", {D, embd.type == GGML_Q6_K}); P["qk_rope"] = pipe("qk_rope", {}); P["add_partials"] = pipe("add_partials", {});
-    P["attn_split"] = pipe("attn_split", {SPLITS, maxctx / SPLITS, NH / NKV}); P["attn_merge"] = pipe("attn_merge", {SPLITS}); P["argmax"] = pipe("argmax", {});
+    P["attn_split"] = pipe("attn_split", {SPLITS, maxctx / SPLITS, NH / NKV}); P["attn_merge"] = pipe("attn_merge", {SPLITS}); P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
   }
   static std::string key(bool q6, uint32_t K, int mode) { return std::string(q6 ? "q6k" : "q4k") + std::to_string(K) + "_" + std::to_string(mode); }
 
+  Buf dumpb{}; size_t dump_bytes = 0;  // debugging: after every stage, copy x..ffn activations here (see "determinism")
+  void full_barrier() {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+  }
   void barrier() {
-    if (qp && !cur.empty()) { vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, stage.size() + 1); stage.push_back(cur); cur.clear(); }
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+    if (qp && !cur.empty()) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, stage.size() + 1);
+    if (dump_bytes && !cur.empty()) {
+      full_barrier();
+      VkBufferCopy bc{x - act.addr, stage.size() * dump_bytes, dump_bytes}; vkCmdCopyBuffer(cb, act.b, dumpb.b, 1, &bc);
+      full_barrier();
+    }
+    if ((qp || dump_bytes) && !cur.empty()) { stage.push_back(cur); cur.clear(); }
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
   }
   void dispatch(const char* p, uint32_t groups, PC pc) {
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, P[p]);
@@ -311,7 +322,9 @@ struct Engine {
     pc.a[7] = state_a;
     vkCmdPushConstants(cb, playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cb, groups, 1, 1);
+    if (serial) barrier();  // debugging: no two dispatches may overlap
   }
+  bool serial = getenv("OURS_SERIAL") != nullptr;
   // mode 0: out = W norm(in); 1: out += W in; 2: out = silu(W norm(in)) * (W2 norm(in))
   void mv(const Mat& m, int mode, uint64_t in, uint64_t normw, uint64_t out, const Mat* m2 = nullptr) {
     bool q6 = m.type == GGML_Q6_K; PC pc{};
@@ -326,6 +339,7 @@ struct Engine {
   }
 
   void record(bool profile = false, bool readback = false) {
+    if (getenv("OURS_DUMP")) { dump_bytes = opart - x; dumpb = alloc(dump_bytes * 512, SYS); }
     if (profile) { VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 512; VK(vkCreateQueryPool(dev, &qi, nullptr, &qp)); }
     VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; VK(vkCreateCommandPool(dev, &cpi, nullptr, &pool));
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
@@ -373,7 +387,28 @@ struct Engine {
     for (uint32_t i = 0; i < n; i++) VK(vkQueueSubmit(queue, 1, &s, VK_NULL_HANDLE));
     VK(vkQueueWaitIdle(queue));
   }
-  void feed(uint32_t token, uint32_t pos) { state[0] = token; state[1] = pos; state[2 + pos] = token; steps(1); }
+  // Sets the input token and position through the GPU, never by CPU writes into memory the GPU also writes: a CPU write
+  // can be shadowed by a stale GPU L2 line from the previous step's argmax (seen as rare nondeterminism and NaN chunks).
+  VkCommandPool spool = VK_NULL_HANDLE; VkCommandBuffer scb;
+  void feed(uint32_t token, uint32_t pos) {
+    if (!spool) {
+      VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+      VK(vkCreateCommandPool(dev, &ci, nullptr, &spool));
+      VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, spool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+      VK(vkAllocateCommandBuffers(dev, &ai, &scb));
+    }
+    VK(vkResetCommandBuffer(scb, 0));
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK(vkBeginCommandBuffer(scb, &bi));
+    uint32_t tp[2] = {token, pos}; size_t so = state_a - host.addr;
+    vkCmdUpdateBuffer(scb, host.b, so, 8, tp); vkCmdUpdateBuffer(scb, host.b, so + (2 + pos) * 4, 4, &token);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    vkCmdPipelineBarrier(scb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    VK(vkEndCommandBuffer(scb));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &scb;
+    VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+    steps(1);
+  }
 };
 
 static void init_vulkan() {
@@ -485,10 +520,24 @@ int main(int argc, char** argv) {
            "\"rms_dp_pct\": %.3f, \"same_top_p_pct\": %.3f}\n", cnt, ppl, pplb, ppl / pplb, s_kld / cnt, pct(0.99), klds.back(), 100 * sqrt(s_dp2 / cnt), 100.0 * same / cnt);
   } else if (cmd == "determinism") {  // ours determinism <model> <n_tokens> [passes]: the same input must give bit-identical logits
     uint32_t n = atoi(argv[3]), passes = argc > 4 ? atoi(argv[4]) : 3; std::vector<uint64_t> h0(n);
+    std::vector<std::vector<uint64_t>> sh0(n);  // OURS_DUMP: per-stage hashes of pass 0
     for (uint32_t ps = 0; ps < passes; ps++) {
-      uint32_t diff = 0, first = UINT32_MAX;
+      uint32_t diff = 0, first = UINT32_MAX; bool reported = false;
       for (uint32_t i = 0; i < n; i++) {
         e.feed((i * 7919u + 13u) % (NV - 1000), i);
+        if (e.dump_bytes && !reported && i > 0) {  // pos 0 snapshots hold leftovers from before the pass
+          std::vector<uint64_t> sh(e.stage.size());
+          for (size_t st = 0; st < sh.size(); st++) {
+            uint64_t h = 1469598103934665603ull; const uint8_t* b = e.dumpb.map + st * e.dump_bytes;
+            for (size_t j = 0; j < e.dump_bytes; j++) h = (h ^ b[j]) * 1099511628211ull;
+            sh[st] = h;
+          }
+          if (ps == 0) sh0[i] = sh;
+          else for (size_t st = 0; st < sh.size(); st++) if (sh[st] != sh0[i][st]) {
+            printf("pass %u pos %u: first differing stage %zu of %zu (%s, layer ~%zu)\n", ps, i, st, sh.size(), e.stage[st].c_str(), st / 7);
+            reported = true; break;
+          }
+        }
         uint64_t h = 1469598103934665603ull; const uint8_t* b = (const uint8_t*)e.rb_logits;
         for (size_t j = 0; j < (size_t)NV * 4; j++) h = (h ^ b[j]) * 1099511628211ull;
         if (ps == 0) h0[i] = h; else if (h != h0[i]) { diff++; if (first == UINT32_MAX) first = i; }
@@ -496,6 +545,22 @@ int main(int argc, char** argv) {
       if (ps) printf("pass %u: %u of %u positions differ from pass 0 (first at %d)\n", ps, diff, n, first == UINT32_MAX ? -1 : (int)first);
       fflush(stdout);
     }
+  } else if (cmd == "memtest") {  // ours memtest <model> <passes>: checksum the whole weight buffer repeatedly; any change = bad reads
+    uint32_t passes = atoi(argv[3]), groups = 768; Buf out = alloc(groups * 8, SYS);
+    VkCommandBuffer mc; VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, e.pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VK(vkAllocateCommandBuffers(dev, &ai, &mc)); std::swap(e.cb, mc);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; VK(vkBeginCommandBuffer(e.cb, &bi));
+    PC c{}; c.a[0] = e.weights.addr; c.a[1] = out.addr; c.u0 = e.used / 16; e.dispatch("checksum", groups, c);
+    VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(e.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
+    VK(vkEndCommandBuffer(e.cb));
+    std::vector<uint32_t> ref; uint32_t bad = 0;
+    for (uint32_t p = 0; p < passes; p++) {
+      e.steps(1);
+      std::vector<uint32_t> v((uint32_t*)out.map, (uint32_t*)out.map + groups * 2);
+      if (p == 0) ref = v; else if (v != ref) { bad++; uint32_t g = 0; while (v[g] == ref[g]) g++; fprintf(stderr, "pass %u: checksum differs (workgroup %u)\n", p, g / 2); }
+    }
+    printf("{\"passes\": %u, \"bad_passes\": %u, \"bytes_per_pass\": %zu}\n", passes, bad, e.used);
   } else if (cmd == "profile") {  // ours profile <model> <n_prompt>: per-stage GPU time of one token, summed by kind
     uint32_t np = atoi(argv[3]);
     for (uint32_t i = 0; i < np; i++) e.feed(1000 + i, i);

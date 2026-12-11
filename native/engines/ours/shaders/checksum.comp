@@ -1,0 +1,13 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x = 256) in;
+// Memory test: per-workgroup XOR/sum checksum of a buffer, read at full bandwidth. a0 = data, a1 = out [groups][2], u0 = uvec4 count.
+shared uvec2 red[256];
+void main() {
+  U4 Dt = U4(pc.a0); uint tid = gl_LocalInvocationID.x, stride = gl_NumWorkGroups.x * 256;
+  uint x = 0, s = 0;
+  for (uint i = gl_GlobalInvocationID.x; i < pc.u0; i += stride) { uvec4 v = Dt.v[i]; x ^= v.x ^ v.y ^ v.z ^ v.w; s += v.x + v.y * 3u + v.z * 5u + v.w * 7u + i; }
+  red[tid] = uvec2(x, s);
+  barrier();
+  if (tid == 0) { uint a = 0, b = 0; for (uint t = 0; t < 256; t++) { a ^= red[t].x; b += red[t].y; } U32 O = U32(pc.a1); O.v[gl_WorkGroupID.x * 2] = a; O.v[gl_WorkGroupID.x * 2 + 1] = b; }
+}
