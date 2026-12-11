@@ -1,0 +1,136 @@
+q4_0-fa1 pp512 r0: 683.54 tok/s  39.9 W  sclk 2299  54C  wait 0s
+q4_0-fa1 pp512 r1: 683.64 tok/s  40.0 W  sclk 2300  54C  wait 2s
+q4_0-fa1 pp512 r2: 683.77 tok/s  39.9 W  sclk 2299  54C  wait 2s
+q4_0-fa1 pp512 r3: 683.89 tok/s  40.1 W  sclk 2300  54C  wait 2s
+q4_0-fa1 pp512 r4: 683.64 tok/s  39.9 W  sclk 2299  54C  wait 2s
+q4_0-fa1 pp2048 r0: 573.20 tok/s  39.8 W  sclk 2298  55C  wait 2s
+q4_0-fa1 pp2048 r1: 572.69 tok/s  39.8 W  sclk 2292  55C  wait 2s
+q4_0-fa1 pp2048 r2: 573.05 tok/s  39.9 W  sclk 2298  56C  wait 2s
+q4_0-fa1 pp2048 r3: 573.16 tok/s  39.9 W  sclk 2300  56C  wait 2s
+q4_0-fa1 pp2048 r4: 573.20 tok/s  39.9 W  sclk 2300  56C  wait 2s
+q4_0-fa1 pp8192 r0: 353.07 tok/s  37.7 W  sclk 2301  57C  wait 2s
+q4_0-fa1 pp8192 r1: 353.09 tok/s  37.8 W  sclk 2301  58C  wait 6s
+q4_0-fa1 pp8192 r2: 353.05 tok/s  37.7 W  sclk 2300  58C  wait 6s
+q4_0-fa1 pp8192 r3: 353.09 tok/s  37.7 W  sclk 2301  58C  wait 6s
+q4_0-fa1 pp8192 r4: 353.02 tok/s  37.7 W  sclk 2300  58C  wait 6s
+q4_0-fa1 tg128 r0: 44.97 tok/s  37.2 W  sclk 2310  55C  wait 8s
+q4_0-fa1 tg128 r1: 44.97 tok/s  37.1 W  sclk 2260  54C  wait 2s
+q4_0-fa1 tg128 r2: 44.98 tok/s  37.2 W  sclk 2310  54C  wait 2s
+q4_0-fa1 tg128 r3: 44.96 tok/s  37.2 W  sclk 2310  54C  wait 2s
+q4_0-fa1 tg128 r4: 44.96 tok/s  37.2 W  sclk 2310  53C  wait 2s
+q4_0-fa1 tg512 r0: 44.39 tok/s  37.8 W  sclk 2310  55C  wait 2s
+q4_0-fa1 tg512 r1: 44.39 tok/s  37.8 W  sclk 2311  55C  wait 2s
+q4_0-fa1 tg512 r2: 44.40 tok/s  37.8 W  sclk 2310  56C  wait 4s
+q4_0-fa1 tg512 r3: 44.39 tok/s  37.8 W  sclk 2311  56C  wait 4s
+q4_0-fa1 tg512 r4: 44.39 tok/s  37.8 W  sclk 2310  56C  wait 4s
+q4_0-fa1                 pp2048   n=5 median   573.16 tok/s [572.69-573.20]  39.9 W  0.070 J/tok  VRAM 2940 MiB
+q4_0-fa1                 pp512    n=5 median   683.64 tok/s [683.54-683.89]  39.9 W  0.058 J/tok  VRAM 2716 MiB
+q4_0-fa1                 pp8192   n=5 median   353.07 tok/s [353.02-353.09]  37.7 W  0.107 J/tok  VRAM 3834 MiB
+q4_0-fa1                 tg128    n=5 median    44.97 tok/s [44.96-44.98]  37.2 W  0.828 J/tok  VRAM 2435 MiB
+q4_0-fa1                 tg512    n=5 median    44.39 tok/s [44.39-44.40]  37.8 W  0.852 J/tok  VRAM 2709 MiB
+q4_0-fa0 pp512 r0: 671.14 tok/s  39.6 W  sclk 2270  55C  wait 4s
+q4_0-fa0 pp512 r1: 671.22 tok/s  39.6 W  sclk 2298  55C  wait 2s
+q4_0-fa0 pp512 r2: 671.03 tok/s  39.6 W  sclk 2297  55C  wait 2s
+q4_0-fa0 pp512 r3: 671.15 tok/s  39.5 W  sclk 2273  55C  wait 2s
+q4_0-fa0 pp512 r4: 671.53 tok/s  39.6 W  sclk 2286  54C  wait 2s
+q4_0-fa0 pp2048 r0: 596.51 tok/s  41.3 W  sclk 2302  56C  wait 2s
+q4_0-fa0 pp2048 r1: 596.67 tok/s  41.3 W  sclk 2302  56C  wait 2s
+q4_0-fa0 pp2048 r2: 596.00 tok/s  41.4 W  sclk 2296  56C  wait 4s
+q4_0-fa0 pp2048 r3: 596.38 tok/s  41.4 W  sclk 2301  56C  wait 4s
+q4_0-fa0 pp2048 r4: 596.51 tok/s  41.3 W  sclk 2302  56C  wait 4s
+q4_0-fa0 tg128 r0: 43.55 tok/s  37.1 W  sclk 2263  54C  wait 2s
+q4_0-fa0 tg128 r1: 43.54 tok/s  37.1 W  sclk 2259  54C  wait 2s
+q4_0-fa0 tg128 r2: 43.55 tok/s  37.1 W  sclk 2263  54C  wait 2s
+q4_0-fa0 tg128 r3: 43.55 tok/s  37.0 W  sclk 2262  54C  wait 2s
+q4_0-fa0 tg128 r4: 43.55 tok/s  37.0 W  sclk 2261  54C  wait 2s
+q4_0-fa0 tg512 r0: 42.64 tok/s  37.8 W  sclk 2311  55C  wait 2s
+q4_0-fa0 tg512 r1: 42.64 tok/s  37.8 W  sclk 2310  55C  wait 2s
+q4_0-fa0 tg512 r2: 42.64 tok/s  37.8 W  sclk 2310  56C  wait 2s
+q4_0-fa0 tg512 r3: 42.64 tok/s  37.8 W  sclk 2310  56C  wait 4s
+q4_0-fa0 tg512 r4: 42.64 tok/s  37.8 W  sclk 2310  56C  wait 4s
+q4_0-fa0                 pp2048   n=5 median   596.51 tok/s [596.00-596.67]  41.3 W  0.069 J/tok  VRAM 2942 MiB
+q4_0-fa0                 pp512    n=5 median   671.15 tok/s [671.03-671.53]  39.6 W  0.059 J/tok  VRAM 2720 MiB
+q4_0-fa0                 tg128    n=5 median    43.55 tok/s [43.54-43.55]  37.1 W  0.851 J/tok  VRAM 2436 MiB
+q4_0-fa0                 tg512    n=5 median    42.64 tok/s [42.64-42.64]  37.8 W  0.886 J/tok  VRAM 2714 MiB
+q4_0-fa1                 pp2048   n=5 median   573.16 tok/s [572.69-573.20]  39.9 W  0.070 J/tok  VRAM 2940 MiB
+q4_0-fa1                 pp512    n=5 median   683.64 tok/s [683.54-683.89]  39.9 W  0.058 J/tok  VRAM 2716 MiB
+q4_0-fa1                 pp8192   n=5 median   353.07 tok/s [353.02-353.09]  37.7 W  0.107 J/tok  VRAM 3834 MiB
+q4_0-fa1                 tg128    n=5 median    44.97 tok/s [44.96-44.98]  37.2 W  0.828 J/tok  VRAM 2435 MiB
+q4_0-fa1                 tg512    n=5 median    44.39 tok/s [44.39-44.40]  37.8 W  0.852 J/tok  VRAM 2709 MiB
+q4_k_m-fa1 pp512 r0: 557.54 tok/s  38.0 W  sclk 2256  55C  wait 4s
+q4_k_m-fa1 pp512 r1: 557.26 tok/s  38.0 W  sclk 2298  55C  wait 2s
+q4_k_m-fa1 pp512 r2: 557.04 tok/s  37.9 W  sclk 2296  55C  wait 2s
+q4_k_m-fa1 pp512 r3: 557.44 tok/s  38.0 W  sclk 2261  55C  wait 2s
+q4_k_m-fa1 pp512 r4: 557.46 tok/s  37.9 W  sclk 2274  54C  wait 2s
+q4_k_m-fa1 pp2048 r0: 481.53 tok/s  38.6 W  sclk 2299  56C  wait 2s
+q4_k_m-fa1 pp2048 r1: 481.54 tok/s  38.6 W  sclk 2298  56C  wait 2s
+q4_k_m-fa1 pp2048 r2: 481.58 tok/s  38.7 W  sclk 2296  56C  wait 2s
+q4_k_m-fa1 pp2048 r3: 481.70 tok/s  38.5 W  sclk 2298  56C  wait 2s
+q4_k_m-fa1 pp2048 r4: 481.59 tok/s  38.6 W  sclk 2299  56C  wait 2s
+q4_k_m-fa1 pp8192 r0: 316.00 tok/s  37.1 W  sclk 2302  57C  wait 2s
+q4_k_m-fa1 pp8192 r1: 316.10 tok/s  37.2 W  sclk 2301  57C  wait 4s
+q4_k_m-fa1 pp8192 r2: 316.09 tok/s  37.2 W  sclk 2300  58C  wait 6s
+q4_k_m-fa1 pp8192 r3: 316.01 tok/s  37.2 W  sclk 2302  58C  wait 6s
+q4_k_m-fa1 pp8192 r4: 316.05 tok/s  37.1 W  sclk 2300  58C  wait 8s
+q4_k_m-fa1 tg128 r0: 43.05 tok/s  36.5 W  sclk 2295  55C  wait 6s
+q4_k_m-fa1 tg128 r1: 43.04 tok/s  36.3 W  sclk 2294  54C  wait 2s
+q4_k_m-fa1 tg128 r2: 43.04 tok/s  36.3 W  sclk 2290  54C  wait 2s
+q4_k_m-fa1 tg128 r3: 43.05 tok/s  36.0 W  sclk 2306  54C  wait 2s
+q4_k_m-fa1 tg128 r4: 43.04 tok/s  36.4 W  sclk 2307  53C  wait 2s
+q4_k_m-fa1 tg512 r0: 42.51 tok/s  37.2 W  sclk 2310  55C  wait 2s
+q4_k_m-fa1 tg512 r1: 42.51 tok/s  37.5 W  sclk 2310  55C  wait 2s
+q4_k_m-fa1 tg512 r2: 42.51 tok/s  37.6 W  sclk 2310  56C  wait 2s
+q4_k_m-fa1 tg512 r3: 42.51 tok/s  37.6 W  sclk 2310  56C  wait 4s
+q4_k_m-fa1 tg512 r4: 42.51 tok/s  37.6 W  sclk 2310  56C  wait 4s
+q4_0-fa0                 pp2048   n=5 median   596.51 tok/s [596.00-596.67]  41.3 W  0.069 J/tok  VRAM 2942 MiB
+q4_0-fa0                 pp512    n=5 median   671.15 tok/s [671.03-671.53]  39.6 W  0.059 J/tok  VRAM 2720 MiB
+q4_0-fa0                 tg128    n=5 median    43.55 tok/s [43.54-43.55]  37.1 W  0.851 J/tok  VRAM 2436 MiB
+q4_0-fa0                 tg512    n=5 median    42.64 tok/s [42.64-42.64]  37.8 W  0.886 J/tok  VRAM 2714 MiB
+q4_0-fa1                 pp2048   n=5 median   573.16 tok/s [572.69-573.20]  39.9 W  0.070 J/tok  VRAM 2940 MiB
+q4_0-fa1                 pp512    n=5 median   683.64 tok/s [683.54-683.89]  39.9 W  0.058 J/tok  VRAM 2716 MiB
+q4_0-fa1                 pp8192   n=5 median   353.07 tok/s [353.02-353.09]  37.7 W  0.107 J/tok  VRAM 3834 MiB
+q4_0-fa1                 tg128    n=5 median    44.97 tok/s [44.96-44.98]  37.2 W  0.828 J/tok  VRAM 2435 MiB
+q4_0-fa1                 tg512    n=5 median    44.39 tok/s [44.39-44.40]  37.8 W  0.852 J/tok  VRAM 2709 MiB
+q4_k_m-fa1               pp2048   n=5 median   481.58 tok/s [481.53-481.70]  38.6 W  0.080 J/tok  VRAM 3056 MiB
+q4_k_m-fa1               pp512    n=5 median   557.44 tok/s [557.04-557.54]  38.0 W  0.068 J/tok  VRAM 2832 MiB
+q4_k_m-fa1               pp8192   n=5 median   316.05 tok/s [316.00-316.10]  37.2 W  0.118 J/tok  VRAM 3950 MiB
+q4_k_m-fa1               tg128    n=5 median    43.04 tok/s [43.04-43.05]  36.3 W  0.843 J/tok  VRAM 2551 MiB
+q4_k_m-fa1               tg512    n=5 median    42.51 tok/s [42.51-42.51]  37.6 W  0.884 J/tok  VRAM 2825 MiB
+q4_k_m-fa0 pp512 r0: 548.28 tok/s  38.1 W  sclk 2261  56C  wait 4s
+q4_k_m-fa0 pp512 r1: 548.76 tok/s  38.2 W  sclk 2274  55C  wait 2s
+q4_k_m-fa0 pp512 r2: 548.97 tok/s  38.0 W  sclk 2277  55C  wait 2s
+q4_k_m-fa0 pp512 r3: 548.76 tok/s  38.1 W  sclk 2278  55C  wait 2s
+q4_k_m-fa0 pp512 r4: 548.90 tok/s  38.1 W  sclk 2278  54C  wait 2s
+q4_k_m-fa0 pp2048 r0: 497.93 tok/s  40.0 W  sclk 2290  56C  wait 2s
+q4_k_m-fa0 pp2048 r1: 497.81 tok/s  40.0 W  sclk 2291  56C  wait 2s
+q4_k_m-fa0 pp2048 r2: 498.04 tok/s  40.0 W  sclk 2293  56C  wait 4s
+q4_k_m-fa0 pp2048 r3: 497.92 tok/s  40.0 W  sclk 2290  56C  wait 4s
+q4_k_m-fa0 pp2048 r4: 497.81 tok/s  39.9 W  sclk 2291  56C  wait 4s
+q4_k_m-fa0 tg128 r0: 41.69 tok/s  35.9 W  sclk 2300  54C  wait 4s
+q4_k_m-fa0 tg128 r1: 41.69 tok/s  35.9 W  sclk 2298  54C  wait 2s
+q4_k_m-fa0 tg128 r2: 41.69 tok/s  35.7 W  sclk 2294  54C  wait 2s
+q4_k_m-fa0 tg128 r3: 41.69 tok/s  35.8 W  sclk 2284  54C  wait 2s
+q4_k_m-fa0 tg128 r4: 41.69 tok/s  35.9 W  sclk 2292  53C  wait 2s
+q4_k_m-fa0 tg512 r0: 40.81 tok/s  36.7 W  sclk 2307  54C  wait 2s
+q4_k_m-fa0 tg512 r1: 40.81 tok/s  36.7 W  sclk 2309  55C  wait 2s
+q4_k_m-fa0 tg512 r2: 40.81 tok/s  36.7 W  sclk 2308  55C  wait 2s
+q4_k_m-fa0 tg512 r3: 40.81 tok/s  36.7 W  sclk 2309  56C  wait 2s
+q4_k_m-fa0 tg512 r4: 40.81 tok/s  36.7 W  sclk 2309  56C  wait 4s
+q4_0-fa0                 pp2048   n=5 median   596.51 tok/s [596.00-596.67]  41.3 W  0.069 J/tok  VRAM 2942 MiB
+q4_0-fa0                 pp512    n=5 median   671.15 tok/s [671.03-671.53]  39.6 W  0.059 J/tok  VRAM 2720 MiB
+q4_0-fa0                 tg128    n=5 median    43.55 tok/s [43.54-43.55]  37.1 W  0.851 J/tok  VRAM 2436 MiB
+q4_0-fa0                 tg512    n=5 median    42.64 tok/s [42.64-42.64]  37.8 W  0.886 J/tok  VRAM 2714 MiB
+q4_0-fa1                 pp2048   n=5 median   573.16 tok/s [572.69-573.20]  39.9 W  0.070 J/tok  VRAM 2940 MiB
+q4_0-fa1                 pp512    n=5 median   683.64 tok/s [683.54-683.89]  39.9 W  0.058 J/tok  VRAM 2716 MiB
+q4_0-fa1                 pp8192   n=5 median   353.07 tok/s [353.02-353.09]  37.7 W  0.107 J/tok  VRAM 3834 MiB
+q4_0-fa1                 tg128    n=5 median    44.97 tok/s [44.96-44.98]  37.2 W  0.828 J/tok  VRAM 2435 MiB
+q4_0-fa1                 tg512    n=5 median    44.39 tok/s [44.39-44.40]  37.8 W  0.852 J/tok  VRAM 2709 MiB
+q4_k_m-fa0               pp2048   n=5 median   497.92 tok/s [497.81-498.04]  40.0 W  0.080 J/tok  VRAM 3058 MiB
+q4_k_m-fa0               pp512    n=5 median   548.76 tok/s [548.28-548.97]  38.1 W  0.069 J/tok  VRAM 2836 MiB
+q4_k_m-fa0               tg128    n=5 median    41.69 tok/s [41.69-41.69]  35.9 W  0.861 J/tok  VRAM 2552 MiB
+q4_k_m-fa0               tg512    n=5 median    40.81 tok/s [40.81-40.81]  36.7 W  0.900 J/tok  VRAM 2829 MiB
+q4_k_m-fa1               pp2048   n=5 median   481.58 tok/s [481.53-481.70]  38.6 W  0.080 J/tok  VRAM 3056 MiB
+q4_k_m-fa1               pp512    n=5 median   557.44 tok/s [557.04-557.54]  38.0 W  0.068 J/tok  VRAM 2832 MiB
+q4_k_m-fa1               pp8192   n=5 median   316.05 tok/s [316.00-316.10]  37.2 W  0.118 J/tok  VRAM 3950 MiB
+q4_k_m-fa1               tg128    n=5 median    43.04 tok/s [43.04-43.05]  36.3 W  0.843 J/tok  VRAM 2551 MiB
+q4_k_m-fa1               tg512    n=5 median    42.51 tok/s [42.51-42.51]  37.6 W  0.884 J/tok  VRAM 2825 MiB
