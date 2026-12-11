@@ -9,6 +9,7 @@ layout(constant_id = 3) const uint NR = 2;
 layout(constant_id = 4) const bool IN_NORM = false;
 layout(constant_id = 5) const bool DUAL = false;  // unused for Q6_K
 layout(constant_id = 6) const bool OUT_ADD = false;
+layout(constant_id = 8) const uint RB = 1;  // row blocks per workgroup, done in a loop: the LDS input is loaded once for all
 layout(constant_id = 7) const uint KS = 1;  // K split across workgroups: >1 writes partial sums [KS][rows] to a6 (see add_partials)
 layout(local_size_x_id = 0) in;
 #include "load_x.glsl"
@@ -38,24 +39,26 @@ void main() {
   load_x(pc.a4, pc.a5, slice);
   const uint NB = K / 256, CH = K / KS / 256 * 4, B0 = slice * (K / KS / 256);
   uint tid = gl_LocalInvocationID.x, lane = tid % TPR;
-  uint row0 = (rb * (WG / TPR) + tid / TPR) * NR;
-  U4 Q = U4(pc.a0), S = U4(pc.a1); F16 D = F16(pc.a2);
-  float acc[NR];
-  for (uint r = 0; r < NR; r++) acc[r] = 0.0;
-  for (uint c = lane; c < CH; c += TPR) {
-    uint lb = c >> 2, b = B0 + lb, uu = c & 3, n = uu >> 1, lh = uu & 1, x4 = (lb * 256 + 128 * n + 16 * lh) / 4;
-    for (uint r = 0; r < NR; r++) {
-      uint blk = (row0 + r) * NB + b, qi = (blk * 4 + uu) * 3;
-      acc[r] += unit(Q.v[qi], Q.v[qi + 1], Q.v[qi + 2], S.v[blk], float(D.v[blk]), n, lh, x4);
+  for (uint rbi = 0; rbi < RB; rbi++) {
+    uint row0 = ((rb * RB + rbi) * (WG / TPR) + tid / TPR) * NR;
+    U4 Q = U4(pc.a0), S = U4(pc.a1); F16 D = F16(pc.a2);
+    float acc[NR];
+    for (uint r = 0; r < NR; r++) acc[r] = 0.0;
+    for (uint c = lane; c < CH; c += TPR) {
+      uint lb = c >> 2, b = B0 + lb, uu = c & 3, n = uu >> 1, lh = uu & 1, x4 = (lb * 256 + 128 * n + 16 * lh) / 4;
+      for (uint r = 0; r < NR; r++) {
+        uint blk = (row0 + r) * NB + b, qi = (blk * 4 + uu) * 3;
+        acc[r] += unit(Q.v[qi], Q.v[qi + 1], Q.v[qi + 2], S.v[blk], float(D.v[blk]), n, lh, x4);
+      }
     }
-  }
-  F32 O = F32(pc.a6);
-  for (uint r = 0; r < NR; r++) {
-    float v = subgroupClusteredAdd(acc[r], TPR);
-    uint row = row0 + r;
-    if (lane == 0 && row < pc.u0) {
-      if (KS > 1) O.v[slice * pc.u0 + row] = v;
-      else O.v[row] = OUT_ADD ? O.v[row] + v : v;
+    F32 O = F32(pc.a6);
+    for (uint r = 0; r < NR; r++) {
+      float v = subgroupClusteredAdd(acc[r], TPR);
+      uint row = row0 + r;
+      if (lane == 0 && row < pc.u0) {
+        if (KS > 1) O.v[slice * pc.u0 + row] = v;
+        else O.v[row] = OUT_ADD ? O.v[row] + v : v;
+      }
     }
   }
 }

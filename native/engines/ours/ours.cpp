@@ -183,7 +183,7 @@ struct Engine {
 
   // Launch shape per matrix kind: threads per row, rows per thread group, workgroup size. Overridable for tuning:
   // OURS_CFG="q4k4096_1=32,2,256;q4k9728_1=..."
-  struct Cfg { uint32_t tpr, nr, wg, ks = 1; };
+  struct Cfg { uint32_t tpr, nr, wg, ks = 1, rb = 1; };
   std::map<std::string, Cfg> cfg;
   void pipelines() {
     for (bool q6 : {false, true}) for (uint32_t K : {D, NH * HD, F}) for (int mode = 0; mode < 3; mode++) {
@@ -192,14 +192,14 @@ struct Engine {
     }
     // Tuned on this card with tools/tune_matvec.py (2026-12-11)
     cfg["q4k2560_0"] = {4, 1, 512}; cfg["q4k4096_1"] = {64, 4, 256}; cfg["q4k9728_1"] = {4, 1, 512};
-    cfg["q4k2560_2"] = {8, 1, 128}; cfg["q6k2560_0"] = {4, 1, 256}; cfg["q6k9728_1"] = {8, 2, 512};
+    cfg["q4k2560_2"] = {8, 1, 128}; cfg["q6k2560_0"] = {4, 1, 128, 1, 2}; cfg["q6k9728_1"] = {8, 2, 256, 1, 2};
     cfg["q4k9728_1"] = {4, 1, 256, 2};  // K split in 2: halves the 38 KB LDS input, twice the workgroups
     if (const char* o = getenv("OURS_CFG")) {
       std::string s = o; size_t p = 0;
       while (p < s.size()) {
         size_t e = s.find(';', p); if (e == std::string::npos) e = s.size();
         std::string item = s.substr(p, e - p); size_t eq = item.find('=');
-        Cfg c; if (eq == std::string::npos || sscanf(item.c_str() + eq + 1, "%u,%u,%u,%u", &c.tpr, &c.nr, &c.wg, &c.ks) < 3) die("bad OURS_CFG");
+        Cfg c; if (eq == std::string::npos || sscanf(item.c_str() + eq + 1, "%u,%u,%u,%u,%u", &c.tpr, &c.nr, &c.wg, &c.ks, &c.rb) < 3) die("bad OURS_CFG");
         if (!cfg.count(item.substr(0, eq))) die("unknown OURS_CFG key");
         cfg[item.substr(0, eq)] = c; p = e + 1;
       }
@@ -207,7 +207,7 @@ struct Engine {
     for (auto& [k, c] : cfg) {
       int mode = k.back() - '0'; uint32_t K = std::stoul(k.substr(3, k.find('_') - 3));
       bool norm = mode != 1, dual = mode == 2, add = mode == 1;  // 0: norm in, 1: add out, 2: norm + dual silu
-      P[k] = pipe(k.substr(0, 3) == "q6k" ? "matvec_q6k_t" + std::to_string(c.tpr) : "matvec_q4k_t" + std::to_string(c.tpr), {c.wg, K, 0, c.nr, norm, dual, add, c.ks});
+      P[k] = pipe(k.substr(0, 3) == "q6k" ? "matvec_q6k_t" + std::to_string(c.tpr) : "matvec_q4k_t" + std::to_string(c.tpr), {c.wg, K, 0, c.nr, norm, dual, add, c.ks, c.rb});
       if (c.ks > 1 && (mode != 1 || K % (256 * c.ks))) die(("K split only for add-out kinds with whole blocks: " + k).c_str());
     }
     P["embed"] = pipe("embed", {}); P["qk_rope"] = pipe("qk_rope", {}); P["add_partials"] = pipe("add_partials", {}); P["attn_split"] = pipe("attn_split", {SPLITS, maxctx / SPLITS}); P["attn_merge"] = pipe("attn_merge", {SPLITS}); P["argmax"] = pipe("argmax", {});
@@ -232,7 +232,7 @@ struct Engine {
     bool q6 = m.type == GGML_Q6_K; PC pc{};
     pc.a[0] = m.a0; pc.a[1] = m.a1; pc.a[2] = q6 ? m.a2 : (m2 ? m2->a0 : 0); pc.a[3] = m2 ? m2->a1 : 0;
     pc.a[4] = in; pc.a[5] = normw; pc.a[6] = out; pc.u0 = m.rows;
-    std::string k = key(q6, m.K, mode); const Cfg& c = cfg[k]; uint32_t per = c.wg / c.tpr * c.nr;
+    std::string k = key(q6, m.K, mode); const Cfg& c = cfg[k]; uint32_t per = c.wg / c.tpr * c.nr * c.rb;
     if (m.rows % per) die(("rows not divisible for " + k).c_str());
     if (c.ks > 1) {  // partial sums, then fold them into the residual
       pc.a[6] = partial; dispatch(k.c_str(), m.rows / per * c.ks, pc); barrier();

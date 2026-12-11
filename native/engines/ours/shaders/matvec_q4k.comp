@@ -9,6 +9,7 @@ layout(constant_id = 3) const uint NR = 2;       // rows per thread group (activ
 layout(constant_id = 4) const bool IN_NORM = false;
 layout(constant_id = 5) const bool DUAL = false; // out = silu(W0 x) * (W2 x)
 layout(constant_id = 6) const bool OUT_ADD = false;
+layout(constant_id = 8) const uint RB = 1;  // row blocks per workgroup, done in a loop: the LDS input is loaded once for all
 layout(constant_id = 7) const uint KS = 1;  // K split across workgroups: >1 writes partial sums [KS][rows] to a6 (see add_partials)
 layout(local_size_x_id = 0) in;
 #include "load_x.glsl"
@@ -32,29 +33,31 @@ void main() {
   load_x(pc.a4, pc.a5, slice);
   const uint NB = K / 256, CH = K / KS / 32, B0 = slice * (K / KS / 256);  // CH chunks in this slice, B0 first block
   uint tid = gl_LocalInvocationID.x, lane = tid % TPR;
-  uint row0 = (rb * (WG / TPR) + tid / TPR) * NR;
-  U4 Q = U4(pc.a0), H = U4(pc.a1), Q2 = U4(pc.a2), H2 = U4(pc.a3);
-  float acc[NR], acc2[NR];
-  for (uint r = 0; r < NR; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
-  for (uint c = lane; c < CH; c += TPR) {
-    uint lb = c >> 3, b = B0 + lb, i = c & 7, j = i >> 1, x4 = (lb * 256 + 64 * j + 16 * (i & 1)) / 4;
-    vec4 xl[4], xh[4];
-    for (uint k = 0; k < 4; k++) { xl[k] = xs[x4 + k]; xh[k] = xs[x4 + 8 + k]; }
-    float sl = dot(xl[0] + xl[1] + xl[2] + xl[3], vec4(1.0)), sh = dot(xh[0] + xh[1] + xh[2] + xh[3], vec4(1.0));
-    for (uint r = 0; r < NR; r++) {
-      uint blk = (row0 + r) * NB + b;
-      acc[r] += chunk(Q.v[blk * 8 + i], H.v[blk], j, xl, xh, sl, sh);
-      if (DUAL) acc2[r] += chunk(Q2.v[blk * 8 + i], H2.v[blk], j, xl, xh, sl, sh);
+  for (uint rbi = 0; rbi < RB; rbi++) {
+    uint row0 = ((rb * RB + rbi) * (WG / TPR) + tid / TPR) * NR;
+    U4 Q = U4(pc.a0), H = U4(pc.a1), Q2 = U4(pc.a2), H2 = U4(pc.a3);
+    float acc[NR], acc2[NR];
+    for (uint r = 0; r < NR; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
+    for (uint c = lane; c < CH; c += TPR) {
+      uint lb = c >> 3, b = B0 + lb, i = c & 7, j = i >> 1, x4 = (lb * 256 + 64 * j + 16 * (i & 1)) / 4;
+      vec4 xl[4], xh[4];
+      for (uint k = 0; k < 4; k++) { xl[k] = xs[x4 + k]; xh[k] = xs[x4 + 8 + k]; }
+      float sl = dot(xl[0] + xl[1] + xl[2] + xl[3], vec4(1.0)), sh = dot(xh[0] + xh[1] + xh[2] + xh[3], vec4(1.0));
+      for (uint r = 0; r < NR; r++) {
+        uint blk = (row0 + r) * NB + b;
+        acc[r] += chunk(Q.v[blk * 8 + i], H.v[blk], j, xl, xh, sl, sh);
+        if (DUAL) acc2[r] += chunk(Q2.v[blk * 8 + i], H2.v[blk], j, xl, xh, sl, sh);
+      }
     }
-  }
-  F32 O = F32(pc.a6);
-  for (uint r = 0; r < NR; r++) {
-    float v = subgroupClusteredAdd(acc[r], TPR);
-    if (DUAL) v = v / (1.0 + exp(-v)) * subgroupClusteredAdd(acc2[r], TPR);
-    uint row = row0 + r;
-    if (lane == 0 && row < pc.u0) {
-      if (KS > 1) O.v[slice * pc.u0 + row] = v;
-      else O.v[row] = OUT_ADD ? O.v[row] + v : v;
+    F32 O = F32(pc.a6);
+    for (uint r = 0; r < NR; r++) {
+      float v = subgroupClusteredAdd(acc[r], TPR);
+      if (DUAL) v = v / (1.0 + exp(-v)) * subgroupClusteredAdd(acc2[r], TPR);
+      uint row = row0 + r;
+      if (lane == 0 && row < pc.u0) {
+        if (KS > 1) O.v[slice * pc.u0 + row] = v;
+        else O.v[row] = OUT_ADD ? O.v[row] + v : v;
+      }
     }
   }
 }
