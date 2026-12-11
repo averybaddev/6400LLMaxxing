@@ -1,5 +1,5 @@
 set(SPV)
-foreach(s matvec_q4k matvec_q6k embed qk_rope attn_split attn_merge argmax)
+foreach(s matvec_q4k matvec_q6k embed qk_rope attn_split attn_merge add_partials argmax)
   set(out ${CMAKE_CURRENT_BINARY_DIR}/shaders/${s}.spv)
   file(GLOB inc ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.glsl)
   add_custom_command(OUTPUT ${out}

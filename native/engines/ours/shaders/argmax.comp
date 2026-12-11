@@ -15,6 +15,7 @@ void main() {
   if (tid == 0) {
     float b = bv[0]; uint bix = bi[0];
     for (uint s = 1; s < gl_NumSubgroups; s++) if (bv[s] > b || (bv[s] == b && bi[s] < bix)) { b = bv[s]; bix = bi[s]; }
+    bix = min(bix, pc.u0 - 1);  // all-NaN logits leave no winner: never hand the embedding lookup an out-of-range row
     U32 St = U32(pc.a7); uint pos = St.v[1];
     St.v[0] = bix; St.v[2 + pos + 1] = bix; St.v[1] = pos + 1;
   }
