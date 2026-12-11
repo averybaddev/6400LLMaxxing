@@ -1,17 +1,33 @@
 #version 460
 #include "common.glsl"
+layout(constant_id = 0) const uint D = 2560;
+layout(constant_id = 1) const bool Q6 = true;  // token_embd type: Q6_K or Q4_K (repacked like the matvec kernels)
 layout(local_size_x = 256) in;
-// Dequantizes one row of the Q6_K token_embd (repacked like matvec_q6k) into x. a0/a1/a2 = q/scales/d, a3 = x, a7 = state.
+// Dequantizes row `token` of token_embd into x. Q6_K: a0/a1/a2 = q/scales/d. Q4_K: a0/a1 = qs/headers. a3 = x.
+uint byte_at(uvec4 h, uint k) { return (h[1 + (k >> 2)] >> (8 * (k & 3))) & 0xFFu; }
+vec2 scale_min(uvec4 h, uint s) {
+  if (s < 4) return vec2(byte_at(h, s) & 63u, byte_at(h, s + 4) & 63u);
+  return vec2((byte_at(h, s + 4) & 0xFu) | ((byte_at(h, s - 4) >> 6) << 4), (byte_at(h, s + 4) >> 4) | ((byte_at(h, s) >> 6) << 4));
+}
 void main() {
-  U4 Q = U4(pc.a0), S = U4(pc.a1); F16 D = F16(pc.a2); F32 X = F32(pc.a3); U32 St = U32(pc.a7);
-  uint row = St.v[0];
-  for (uint e = gl_LocalInvocationID.x; e < 2560; e += 256) {
-    uint b = e >> 8, y = e & 255, n = y >> 7, rem = y & 127, g = rem >> 5, l = rem & 31, lh = l >> 4, t = l & 15;
-    uint blk = row * 10 + b, qi = (blk * 4 + 2 * n + lh) * 3;
-    uint src = Q.v[qi + (g & 1)][t >> 2] >> (8 * (t & 3));
-    uint q = ((g < 2 ? src : src >> 4) & 0xFu) | (((Q.v[qi + 2][t >> 2] >> (8 * (t & 3) + 2 * g)) & 3u) << 4);
-    uint k = 8 * n + lh + 2 * g;
-    float s = float(bitfieldExtract(int(S.v[blk][k >> 2]), int(8 * (k & 3)), 8));
-    X.v[e] = float(D.v[blk]) * s * (float(q) - 32.0);
+  U4 Q = U4(pc.a0), S = U4(pc.a1); F16 Dd = F16(pc.a2); F32 X = F32(pc.a3);
+  uint row = U32(pc.a7).v[0];
+  for (uint e = gl_LocalInvocationID.x; e < D; e += 256) {
+    uint b = e >> 8, y = e & 255, blk = row * (D / 256) + b;
+    if (Q6) {
+      uint n = y >> 7, rem = y & 127, g = rem >> 5, l = rem & 31, lh = l >> 4, t = l & 15;
+      uint qi = (blk * 4 + 2 * n + lh) * 3;
+      uint src = Q.v[qi + (g & 1)][t >> 2] >> (8 * (t & 3));
+      uint q = ((g < 2 ? src : src >> 4) & 0xFu) | (((Q.v[qi + 2][t >> 2] >> (8 * (t & 3) + 2 * g)) & 3u) << 4);
+      uint k = 8 * n + lh + 2 * g;
+      float s = float(bitfieldExtract(int(S.v[blk][k >> 2]), int(8 * (k & 3)), 8));
+      X.v[e] = float(Dd.v[blk]) * s * (float(q) - 32.0);
+    } else {
+      uint j = y >> 6, r = y & 63, l = r & 31, t = l & 15;  // pair j: 32 low nibbles then 32 high nibbles
+      uint byte = Q.v[blk * 8 + 2 * j + (l >> 4)][t >> 2] >> (8 * (t & 3));
+      uint q = (r < 32 ? byte : byte >> 4) & 0xFu;
+      uvec4 h = S.v[blk]; vec2 dm = unpackHalf2x16(h.x), sm = scale_min(h, 2 * j + (r >> 5));
+      X.v[e] = dm.x * sm.x * float(q) - dm.y * sm.y;
+    }
   }
 }

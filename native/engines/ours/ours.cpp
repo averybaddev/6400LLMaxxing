@@ -1,4 +1,5 @@
-// Our engine v1: Qwen3-4B (Q4_K_M GGUF, weights repacked losslessly) on the RX 6400 only. Vulkan compute, decode path.
+// Our engine v1: llama-family decoders (qwen3, llama, mistral3) from Q4_K/Q6_K GGUFs, weights repacked losslessly,
+// on the RX 6400 only. Vulkan compute, decode path. Dimensions come from the GGUF; tuning per model in models/tune/.
 //   ours check <model.gguf> <ref_logits.bin>   compare logits with llama.cpp position by position
 //   ours bench <model.gguf> <n_prompt> <n_gen>  greedy decode speed (prompt fed token by token in v1)
 #include <vulkan/vulkan.h>
@@ -12,21 +13,24 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <algorithm>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
 #define VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "%s failed: %d (line %d)\n", #x, r_, __LINE__); exit(1); } } while (0)
 static void die(const char* m) { fprintf(stderr, "%s\n", m); exit(1); }
 
-// ---- Model constants (Qwen3-4B), hard-coded by design ----
-constexpr uint32_t D = 2560, F = 9728, NL = 36, NH = 32, NKV = 8, HD = 128, NV = 151936;
+// ---- Model shape, filled from the GGUF at load ----
+static uint32_t D, F, NL, NH, NKV, HD, NV;
 constexpr uint32_t GGML_F32 = 0, GGML_Q4_K = 12, GGML_Q6_K = 14;
 
 // ---- Minimal GGUF reader ----
 struct Tensor { uint32_t type; std::vector<uint64_t> ne; uint64_t off; };
 struct Gguf {
   uint8_t* map = nullptr; size_t size = 0, data = 0; std::map<std::string, Tensor> t;
+  std::map<std::string, double> num; std::map<std::string, std::string> strs;  // scalar metadata
   size_t p = 0;
   template <class T> T rd() { T v; memcpy(&v, map + p, sizeof v); p += sizeof v; return v; }
   std::string str() { uint64_t n = rd<uint64_t>(); std::string s((char*)map + p, n); p += n; return s; }
@@ -44,8 +48,15 @@ struct Gguf {
     rd<uint32_t>(); uint64_t nt = rd<uint64_t>(), nkv = rd<uint64_t>(); uint32_t align = 32;
     for (uint64_t i = 0; i < nkv; i++) {
       std::string k = str(); uint32_t ty = rd<uint32_t>();
-      if (k == "general.alignment") { align = rd<uint32_t>(); continue; }
-      skip(ty);
+      size_t at = p;
+      switch (ty) {
+        case 0: num[k] = rd<uint8_t>(); break; case 1: num[k] = rd<int8_t>(); break; case 2: num[k] = rd<uint16_t>(); break;
+        case 3: num[k] = rd<int16_t>(); break; case 4: num[k] = rd<uint32_t>(); break; case 5: num[k] = rd<int32_t>(); break;
+        case 6: num[k] = rd<float>(); break; case 7: num[k] = rd<uint8_t>(); break; case 8: strs[k] = str(); break;
+        case 10: num[k] = (double)rd<uint64_t>(); break; case 11: num[k] = (double)rd<int64_t>(); break; case 12: num[k] = rd<double>(); break;
+        default: p = at; skip(ty);
+      }
+      if (k == "general.alignment") align = num[k];
     }
     for (uint64_t i = 0; i < nt; i++) {
       std::string n = str(); Tensor x; uint32_t nd = rd<uint32_t>();
@@ -56,26 +67,33 @@ struct Gguf {
   }
   const Tensor& get(const std::string& n) { auto it = t.find(n); if (it == t.end()) die(("missing tensor " + n).c_str()); return it->second; }
   const uint8_t* ptr(const Tensor& x) { return map + data + x.off; }
+  bool has(const std::string& n) const { return t.count(n) > 0; }
+  double getn(const std::string& k, double def = NAN) { auto it = num.find(k); if (it != num.end()) return it->second; if (std::isnan(def)) die(("missing key " + k).c_str()); return def; }
 };
 
 // ---- Vulkan ----
 static VkDevice dev; static VkPhysicalDevice phys; static VkQueue queue;
 struct Buf { VkBuffer b; VkDeviceMemory m; uint8_t* map; uint64_t addr; size_t size; };
 
-static Buf alloc(size_t size, bool host) {
+enum Mem { DEV, BAR, SYS };  // VRAM only; VRAM mapped through ReBAR (CPU writes fine, reads uncached); cached system RAM
+static Buf alloc(size_t size, Mem where) {
+  bool host = where != DEV;
   Buf r{}; r.size = size;
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = size;
-  bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
   VK(vkCreateBuffer(dev, &bi, nullptr, &r.b));
   VkMemoryRequirements req; vkGetBufferMemoryRequirements(dev, r.b, &req);
   VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(phys, &mp);
   // Host-visible VRAM (ReBAR) lets us memcpy weights straight in; GPU reads are the same VRAM either way.
-  VkMemoryPropertyFlags want = host ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                                    : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+  VkMemoryPropertyFlags want = where == BAR ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                             : where == SYS ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+                                            : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
   uint32_t type = UINT32_MAX;
-  for (uint32_t i = 0; i < mp.memoryTypeCount && type == UINT32_MAX; i++)
-    if ((req.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want &&
-        (host || !(mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) type = i;
+  for (uint32_t i = 0; i < mp.memoryTypeCount && type == UINT32_MAX; i++) {
+    VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+    bool local = f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, vis = f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    if ((req.memoryTypeBits & (1u << i)) && (f & want) == want && (where == BAR || (where == DEV ? !vis : !local))) type = i;
+  }
   if (type == UINT32_MAX) die("no suitable memory type");
   VkMemoryAllocateFlagsInfo fi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO}; fi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
   VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fi}; ai.allocationSize = req.size; ai.memoryTypeIndex = type;
@@ -86,7 +104,7 @@ static Buf alloc(size_t size, bool host) {
   return r;
 }
 
-struct PC { uint64_t a[8]; uint32_t u0, u1; };
+struct PC { uint64_t a[9]; uint32_t u0, u1, u2, u3; float f0, f1; };  // matches common.glsl
 static VkPipelineLayout playout;
 static std::string spvDir;
 
@@ -114,10 +132,13 @@ struct Mat { uint32_t type, rows, K; uint64_t a0, a1, a2; };
 struct Layer { Mat q, k, v, o, gate, up, down; uint64_t attn_norm, ffn_norm, q_norm, k_norm; };
 
 struct Engine {
-  Gguf g; Buf weights, kv, act, host; uint32_t maxctx;
-  std::vector<Layer> L; Mat embd; uint64_t out_norm;
+  Gguf g; Buf weights, kv, act, host, rb; uint32_t maxctx; std::string name;
+  std::vector<Layer> L; Mat embd, head; uint64_t out_norm, rope_a;
+  // architecture details: RMS eps, NEOX vs adjacent RoPE pairs, QK norm, per-pair RoPE frequency, RoPE magnitude, BOS
+  float eps = 1e-6f, rope_mscale = 1.0f; bool neox = false, qknorm = false; std::vector<float> rope_freq; int bos = -1;
+  float* rb_logits = nullptr;  // cached-RAM copy of the logits (check / kld modes)
   uint64_t x, q, k, v, att, ffn, opart, mlpart, partial, logits_a, state_a; float* logits; uint32_t* state;
-  static constexpr uint32_t SPLITS = 16;  // flash-decoding position splits: 8 KV heads x 16 = 128 workgroups float* logits; uint32_t* state;
+  static constexpr uint32_t SPLITS = 16;  // flash-decoding position splits per KV head
   std::map<std::string, VkPipeline> P;
   VkCommandPool pool; VkCommandBuffer cb;
   VkQueryPool qp = VK_NULL_HANDLE; std::vector<std::string> stage; std::string cur;  // profiling: one timestamp per stage
@@ -131,6 +152,7 @@ struct Engine {
     const Tensor& t = g.get(n); if (t.type != GGML_F32 || t.ne[0] != len) die(("bad f32 tensor " + n).c_str());
     uint64_t a = place(len * 4); if (weights.map) memcpy(hostp(a), g.ptr(t), len * 4); return a;
   }
+  uint64_t floats(const std::vector<float>& v) { uint64_t a = place(v.size() * 4); if (weights.map) memcpy(hostp(a), v.data(), v.size() * 4); return a; }
   Mat mat(const std::string& n, uint32_t K, uint32_t rows) {
     const Tensor& t = g.get(n);
     if (t.ne[0] != K || t.ne[1] != rows) die(("bad shape " + n).c_str());
@@ -156,6 +178,8 @@ struct Engine {
   void build() {
     used = 0; L.resize(NL);
     embd = mat("token_embd.weight", D, NV); out_norm = f32("output_norm.weight", D);
+    head = g.has("output.weight") ? mat("output.weight", D, NV) : embd;  // tied embeddings reuse token_embd as the LM head
+    rope_a = floats(rope_freq);
     for (uint32_t l = 0; l < NL; l++) {
       std::string b = "blk." + std::to_string(l) + ".";
       Layer& y = L[l];
@@ -163,20 +187,66 @@ struct Engine {
       y.o = mat(b + "attn_output.weight", NH * HD, D);
       y.gate = mat(b + "ffn_gate.weight", D, F); y.up = mat(b + "ffn_up.weight", D, F); y.down = mat(b + "ffn_down.weight", F, D);
       y.attn_norm = f32(b + "attn_norm.weight", D); y.ffn_norm = f32(b + "ffn_norm.weight", D);
-      y.q_norm = f32(b + "attn_q_norm.weight", HD); y.k_norm = f32(b + "attn_k_norm.weight", HD);
+      if (qknorm) { y.q_norm = f32(b + "attn_q_norm.weight", HD); y.k_norm = f32(b + "attn_k_norm.weight", HD); }
     }
   }
 
+  void hparams() {
+    std::string arch = g.strs["general.architecture"];
+    if (arch != "qwen3" && arch != "llama" && arch != "mistral3") die(("unsupported architecture " + arch).c_str());
+    auto key = [&](const char* k) { return arch + "." + k; };
+    NL = g.getn(key("block_count")); D = g.getn(key("embedding_length")); F = g.getn(key("feed_forward_length"));
+    NH = g.getn(key("attention.head_count")); NKV = g.getn(key("attention.head_count_kv"));
+    HD = g.getn(key("attention.key_length"), D / NH); NV = g.get("token_embd.weight").ne[1];
+    eps = g.getn(key("attention.layer_norm_rms_epsilon"));
+    if (HD != 128 || g.getn(key("attention.value_length"), HD) != 128) die("head dim must be 128");
+    if (NH % NKV || NH / NKV > 4) die("need 1-4 query heads per KV head");
+    if (D % 256 || F % 256) die("hidden sizes must be multiples of 256");
+    // Llama-4-style query temperature (mistral3): 1 + s*ln(floor(pos / n_orig) + 1) is exactly 1 while pos < n_orig
+    if (g.getn(key("attention.temperature_scale"), 0) != 0 && maxctx > g.getn(key("rope.scaling.original_context_length"), 0))
+      die("attention temperature scaling would be active within the context: not supported");
+    neox = arch == "qwen3"; qknorm = g.has("blk.0.attn_q_norm.weight");
+    if (g.getn("tokenizer.ggml.add_bos_token", 0)) bos = g.getn("tokenizer.ggml.bos_token_id");
+    // RoPE as ggml computes it, folded into one frequency per pair: base^(-2i/d), divided by llama3 rope_freqs,
+    // with YaRN's interpolation/extrapolation ramp. Magnitude scale cancels to 1 for the YaRN settings llama.cpp uses here.
+    float base = g.getn(key("rope.freq_base"), 10000), theta_scale = powf(base, -2.0f / HD), fs = 1.0f, ext = 0.0f, c0 = 0, c1 = 0;
+    std::string scaling = g.strs.count(key("rope.scaling.type")) ? g.strs[key("rope.scaling.type")] : "none";
+    if (scaling == "yarn") {
+      float factor = g.getn(key("rope.scaling.factor")), orig = g.getn(key("rope.scaling.original_context_length"));
+      float bf = g.getn(key("rope.scaling.yarn_beta_fast"), 32), bs = g.getn(key("rope.scaling.yarn_beta_slow"), 1);
+      fs = 1.0f / factor; ext = 1.0f;
+      auto corr = [&](float n_rot) { return HD * logf(orig / (n_rot * 2 * (float)M_PI)) / (2 * logf(base)); };
+      c0 = std::max(0.0f, floorf(corr(bf))); c1 = std::min((float)HD - 1, ceilf(corr(bs)));
+      float logmul = g.getn(key("rope.scaling.yarn_log_multiplier"), 0);
+      auto ms = [](float sc, float m) { return sc <= 1.0f ? 1.0f : 0.1f * m * logf(sc) + 1.0f; };
+      float attn = logmul != 0 ? ms(factor, 1.0f) / ms(factor, logmul) : ms(factor, 1.0f);
+      attn *= 1.0f / (1.0f + 0.1f * logf(factor));                 // llama.cpp cancels ggml's re-applied factor ...
+      rope_mscale = attn * (1.0f + 0.1f * logf(1.0f / fs));         // ... which ggml then applies
+    } else if (scaling != "none" && scaling != "linear") die(("unsupported rope scaling " + scaling).c_str());
+    if (scaling == "linear") fs = 1.0f / g.getn(key("rope.scaling.factor"));
+    const float* ff = nullptr;
+    if (g.has("rope_freqs.weight")) ff = (const float*)g.ptr(g.get("rope_freqs.weight"));
+    rope_freq.resize(HD / 2); float th = 1.0f;
+    for (uint32_t i = 0; i < HD / 2; i++, th *= theta_scale) {
+      float extrap = th / (ff ? ff[i] : 1.0f), mix = 0;
+      if (ext != 0) { float y = (float)(i - c0) / std::max(0.001f, c1 - c0); mix = (1 - std::min(1.0f, std::max(0.0f, y))) * ext; }
+      rope_freq[i] = extrap * fs * (1 - mix) + extrap * mix;
+    }
+    fprintf(stderr, "%s: %u layers, d %u, ffn %u, heads %u/%u, vocab %u, eps %g, rope %s base %g scaling %s, qk-norm %d, bos %d\n",
+            arch.c_str(), NL, D, F, NH, NKV, NV, eps, neox ? "neox" : "norm", base, scaling.c_str(), qknorm, bos);
+  }
+
   void load(const char* path, uint32_t ctx) {
-    maxctx = ctx; g.open(path);
+    maxctx = ctx; g.open(path); hparams();
+    name = path; name = name.substr(name.rfind('/') + 1); name = name.substr(0, name.rfind('.'));
     weights.map = nullptr; weights.addr = 0; build();  // measure
-    size_t total = used; weights = alloc(total, true); build();  // write
+    size_t total = used; weights = alloc(total, BAR); build();  // write
     munmap(g.map, g.size);
-    kv = alloc((size_t)2 * NL * NKV * maxctx * HD * 2, false);
-    act = alloc(64 << 10 << 4, true);  // 1 MiB of activations, carved below
+    kv = alloc((size_t)2 * NL * NKV * maxctx * HD * 2, DEV);
+    act = alloc(((size_t)4 * D + 2 * NH * HD + 2 * NKV * HD + F + SPLITS * NH * (HD + 2) + 8 * D) * 4 + 16 * 256, BAR);
     size_t o = 0; auto carve = [&](size_t n) { uint64_t a = act.addr + o; o += (n * 4 + 255) / 256 * 256; return a; };
     x = carve(D); q = carve(NH * HD); k = carve(NKV * HD); v = carve(NKV * HD); att = carve(NH * HD); ffn = carve(F); opart = carve(SPLITS * NH * HD); mlpart = carve(SPLITS * NH * 2); partial = carve(8 * D);
-    host = alloc(NV * 4 + (maxctx + 8) * 4, true);
+    host = alloc(NV * 4 + (maxctx + 8) * 4, BAR);
     logits_a = host.addr; logits = (float*)host.map; state_a = host.addr + NV * 4; state = (uint32_t*)(host.map + NV * 4);
     fprintf(stderr, "weights %.1f MiB, KV cache %.1f MiB (ctx %u)\n", total / 1048576.0, kv.size / 1048576.0, maxctx);
   }
@@ -185,32 +255,47 @@ struct Engine {
   // OURS_CFG="q4k4096_1=32,2,256;q4k9728_1=..."
   struct Cfg { uint32_t tpr, nr, wg, ks = 1, rb = 1; };
   std::map<std::string, Cfg> cfg;
+  std::string tuneDir;
+  void apply_cfg(const std::string& s, const char* what) {  // "key=tpr,nr,wg[,ks[,rb]]" items separated by ';' or newlines
+    std::string flat;  // drop '#' comment lines first, so comments may contain anything
+    for (size_t p = 0; p < s.size();) {
+      size_t e = s.find('\n', p); if (e == std::string::npos) e = s.size();
+      std::string line = s.substr(p, e - p); p = e + 1;
+      if (!line.empty() && line[0] != '#') flat += line + ";";
+    }
+    size_t p = 0;
+    while (p < flat.size()) {
+      size_t e = flat.find(';', p); if (e == std::string::npos) e = flat.size();
+      std::string item = flat.substr(p, e - p); p = e + 1;
+      if (item.empty()) continue;
+      size_t eq = item.find('='); Cfg c;
+      if (eq == std::string::npos || sscanf(item.c_str() + eq + 1, "%u,%u,%u,%u,%u", &c.tpr, &c.nr, &c.wg, &c.ks, &c.rb) < 3) die((std::string("bad cfg item in ") + what + ": " + item).c_str());
+      if (!cfg.count(item.substr(0, eq))) { fprintf(stderr, "%s: ignoring %s (not used by this model)\n", what, item.c_str()); continue; }
+      cfg[item.substr(0, eq)] = c;
+    }
+  }
   void pipelines() {
-    for (bool q6 : {false, true}) for (uint32_t K : {D, NH * HD, F}) for (int mode = 0; mode < 3; mode++) {
-      if (q6 && mode == 2) continue;
-      cfg[key(q6, K, mode)] = q6 ? Cfg{8, 2, 256} : Cfg{16, 2, 256};
+    // matrix kinds this model actually uses; safe defaults (divide every row count we've met), then per-model tuning
+    std::map<std::string, std::set<uint32_t>> rows;  // row counts per kind: a launch shape must divide all of them
+    auto use = [&](const Mat& m, int mode) { std::string k = key(m.type == GGML_Q6_K, m.K, mode); cfg[k] = m.type == GGML_Q6_K ? Cfg{8, 1, 256} : Cfg{16, 1, 256}; rows[k].insert(m.rows); };
+    for (auto& y : L) { use(y.q, 0); use(y.k, 0); use(y.v, 0); use(y.o, 1); use(y.gate, 2); use(y.down, 1); }
+    use(head, 0);
+    if (getenv("OURS_LIST_KINDS")) {  // for tools/tune_matvec.py
+      for (auto& [k, r] : rows) { printf("%s", k.c_str()); for (uint32_t x : r) printf(" %u", x); printf("\n"); }
+      exit(0);
     }
-    // Tuned on this card with tools/tune_matvec.py (2026-12-11)
-    cfg["q4k2560_0"] = {4, 1, 512}; cfg["q4k4096_1"] = {64, 4, 256}; cfg["q4k9728_1"] = {4, 1, 512};
-    cfg["q4k2560_2"] = {8, 1, 128}; cfg["q6k2560_0"] = {4, 1, 128, 1, 2}; cfg["q6k9728_1"] = {8, 2, 256, 1, 2};
-    cfg["q4k9728_1"] = {4, 1, 256, 2};  // K split in 2: halves the 38 KB LDS input, twice the workgroups
-    if (const char* o = getenv("OURS_CFG")) {
-      std::string s = o; size_t p = 0;
-      while (p < s.size()) {
-        size_t e = s.find(';', p); if (e == std::string::npos) e = s.size();
-        std::string item = s.substr(p, e - p); size_t eq = item.find('=');
-        Cfg c; if (eq == std::string::npos || sscanf(item.c_str() + eq + 1, "%u,%u,%u,%u,%u", &c.tpr, &c.nr, &c.wg, &c.ks, &c.rb) < 3) die("bad OURS_CFG");
-        if (!cfg.count(item.substr(0, eq))) die("unknown OURS_CFG key");
-        cfg[item.substr(0, eq)] = c; p = e + 1;
-      }
-    }
+    std::string tf = tuneDir + "/" + name + ".cfg";
+    if (FILE* f = fopen(tf.c_str(), "r")) { std::string s; char buf[4096]; size_t n; while ((n = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n); fclose(f); apply_cfg(s, tf.c_str()); fprintf(stderr, "tuning: %s\n", tf.c_str()); }
+    else fprintf(stderr, "tuning: none for %s (defaults)\n", name.c_str());
+    if (const char* o = getenv("OURS_CFG")) apply_cfg(o, "OURS_CFG");
     for (auto& [k, c] : cfg) {
       int mode = k.back() - '0'; uint32_t K = std::stoul(k.substr(3, k.find('_') - 3));
       bool norm = mode != 1, dual = mode == 2, add = mode == 1;  // 0: norm in, 1: add out, 2: norm + dual silu
       P[k] = pipe(k.substr(0, 3) == "q6k" ? "matvec_q6k_t" + std::to_string(c.tpr) : "matvec_q4k_t" + std::to_string(c.tpr), {c.wg, K, 0, c.nr, norm, dual, add, c.ks, c.rb});
       if (c.ks > 1 && (mode != 1 || K % (256 * c.ks))) die(("K split only for add-out kinds with whole blocks: " + k).c_str());
     }
-    P["embed"] = pipe("embed", {}); P["qk_rope"] = pipe("qk_rope", {}); P["add_partials"] = pipe("add_partials", {}); P["attn_split"] = pipe("attn_split", {SPLITS, maxctx / SPLITS}); P["attn_merge"] = pipe("attn_merge", {SPLITS}); P["argmax"] = pipe("argmax", {});
+    P["embed"] = pipe("embed", {D, embd.type == GGML_Q6_K}); P["qk_rope"] = pipe("qk_rope", {}); P["add_partials"] = pipe("add_partials", {});
+    P["attn_split"] = pipe("attn_split", {SPLITS, maxctx / SPLITS, NH / NKV}); P["attn_merge"] = pipe("attn_merge", {SPLITS}); P["argmax"] = pipe("argmax", {});
   }
   static std::string key(bool q6, uint32_t K, int mode) { return std::string(q6 ? "q6k" : "q4k") + std::to_string(K) + "_" + std::to_string(mode); }
 
@@ -231,7 +316,7 @@ struct Engine {
   void mv(const Mat& m, int mode, uint64_t in, uint64_t normw, uint64_t out, const Mat* m2 = nullptr) {
     bool q6 = m.type == GGML_Q6_K; PC pc{};
     pc.a[0] = m.a0; pc.a[1] = m.a1; pc.a[2] = q6 ? m.a2 : (m2 ? m2->a0 : 0); pc.a[3] = m2 ? m2->a1 : 0;
-    pc.a[4] = in; pc.a[5] = normw; pc.a[6] = out; pc.u0 = m.rows;
+    pc.a[4] = in; pc.a[5] = normw; pc.a[6] = out; pc.u0 = m.rows; pc.f0 = eps;
     std::string k = key(q6, m.K, mode); const Cfg& c = cfg[k]; uint32_t per = c.wg / c.tpr * c.nr * c.rb;
     if (m.rows % per) die(("rows not divisible for " + k).c_str());
     if (c.ks > 1) {  // partial sums, then fold them into the residual
@@ -240,7 +325,7 @@ struct Engine {
     } else dispatch(k.c_str(), m.rows / per, pc);
   }
 
-  void record(bool profile = false) {
+  void record(bool profile = false, bool readback = false) {
     if (profile) { VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 512; VK(vkCreateQueryPool(dev, &qi, nullptr, &qp)); }
     VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; VK(vkCreateCommandPool(dev, &cpi, nullptr, &pool));
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
@@ -255,17 +340,26 @@ struct Engine {
     for (uint32_t l = 0; l < NL; l++) {
       const Layer& y = L[l];
       mv(y.q, 0, x, y.attn_norm, q); mv(y.k, 0, x, y.attn_norm, k); mv(y.v, 0, x, y.attn_norm, v); barrier();  // q/k/v overlap
-      PC r{}; r.a[0] = q; r.a[1] = k; r.a[2] = v; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * l) * kvl; r.a[6] = kv.addr + (2 * l + 1) * kvl; r.u0 = maxctx;
-      dispatch("qk_rope", 48, r); barrier();
-      PC a{}; a.a[0] = q; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = att; a.u0 = maxctx;
+      PC r{}; r.a[0] = q; r.a[1] = k; r.a[2] = v; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * l) * kvl; r.a[6] = kv.addr + (2 * l + 1) * kvl;
+      r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
+      dispatch("qk_rope", NH + 2 * NKV, r); barrier();
+      PC a{}; a.a[0] = q; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = att; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV;
       dispatch("attn_split", NKV * SPLITS, a); barrier();
       dispatch("attn_merge", NH, a); barrier();
       mv(y.o, 1, att, 0, x); barrier();
       mv(y.gate, 2, x, y.ffn_norm, ffn, &y.up); barrier();
       mv(y.down, 1, ffn, 0, x); barrier();
     }
-    mv(embd, 0, x, out_norm, logits_a); barrier();  // tied embeddings: token_embd is also the LM head
+    mv(head, 0, x, out_norm, logits_a); barrier();
     PC am{}; am.a[0] = logits_a; am.u0 = NV; dispatch("argmax", 1, am); barrier();
+    if (readback) {  // copy logits to cached system RAM: CPU reads of ReBAR VRAM are uncached and cost ~80 ms per 600 KB
+      rb = alloc(NV * 4, SYS); rb_logits = (float*)rb.map;
+      VkMemoryBarrier cb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cb2, 0, nullptr, 0, nullptr);
+      VkBufferCopy bc{0, 0, NV * 4}; vkCmdCopyBuffer(cb, host.b, rb.b, 1, &bc);
+      VkMemoryBarrier tb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &tb, 0, nullptr, 0, nullptr);
+    }
     VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
     VK(vkEndCommandBuffer(cb));
@@ -312,7 +406,9 @@ int main(int argc, char** argv) {
   std::string exe = argv[0]; spvDir = exe.substr(0, exe.rfind('/') + 1) + "shaders";
   std::string cmd = argv[1];
   init_vulkan();
-  Engine e; double t0 = now(); e.load(argv[2], 4096); e.pipelines(); e.record(cmd == "profile");
+  Engine e; e.tuneDir = exe.substr(0, exe.rfind('/') + 1) + "../../../../models/tune";  // build/native/engines/ours -> repo
+  if (const char* td = getenv("OURS_TUNE_DIR")) e.tuneDir = td;
+  double t0 = now(); e.load(argv[2], 4096); e.pipelines(); e.record(cmd == "profile", cmd == "check" || cmd == "kld" || cmd == "determinism");
   fprintf(stderr, "loaded in %.2f s\n", now() - t0);
 
   if (cmd == "check") {
@@ -323,9 +419,7 @@ int main(int argc, char** argv) {
     int top1 = 0; double kl_sum = 0, kl_max = 0, maxdiff = 0;
     for (int i = 0; i < n; i++) {
       e.feed(toks[i], i);
-      // One sequential copy out of VRAM: the CPU reads host-visible VRAM uncached, so many passes over it took 1.6 s per position.
-      static std::vector<float> lo(NV); memcpy(lo.data(), e.logits, NV * 4);
-      const float* r = &ref[(size_t)i * nv]; const float* o = lo.data();
+      const float* r = &ref[(size_t)i * nv]; const float* o = e.rb_logits;
       int ar = 0, ao = 0; double mr = -1e30, mo = -1e30;
       for (int v = 0; v < nv; v++) { if (r[v] > r[ar]) ar = v; if (o[v] > o[ao]) ao = v; mr = std::max(mr, (double)r[v]); mo = std::max(mo, (double)o[v]); maxdiff = std::max(maxdiff, (double)fabs(r[v] - o[v])); }
       double zr = 0, zo = 0; for (int v = 0; v < nv; v++) { zr += exp(r[v] - mr); zo += exp(o[v] - mo); }
@@ -335,6 +429,73 @@ int main(int argc, char** argv) {
       if (i < 3 || ar != ao) fprintf(stderr, "pos %d: ref top %d (%.3f) ours %d (%.3f) KL %.5f\n", i, ar, r[ar], ao, o[ao], kl);
     }
     printf("{\"positions\": %d, \"top1_agree\": %.4f, \"mean_kl\": %.6f, \"max_kl\": %.6f, \"max_abs_logit_diff\": %.4f}\n", n, (double)top1 / n, kl_sum / n, kl_max, maxdiff);
+  } else if (cmd == "kld") {  // ours kld <model> <base.kld> [n_chunks] [bos_id]: llama.cpp --kl-divergence statistics, same positions
+    FILE* f = fopen(argv[3], "rb"); if (!f) die("no .kld file");
+    char magic[8]; uint32_t n_ctx; int32_t n_vocab, n_chunk;
+    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "_logits_", 8) || fread(&n_ctx, 4, 1, f) != 1 || fread(&n_vocab, 4, 1, f) != 1 || fread(&n_chunk, 4, 1, f) != 1) die("bad .kld header");
+    if (n_vocab != (int)NV) die("vocabulary mismatch");
+    if (argc > 4) n_chunk = std::min(n_chunk, atoi(argv[4]));
+    int bos = argc > 5 ? atoi(argv[5]) : e.bos;  // llama.cpp puts BOS at the start of each chunk when the model adds one
+    std::vector<int32_t> toks((size_t)n_ctx * n_chunk);
+    // the file holds tokens for all of its chunks; read ours, then skip to the log-prob section
+    long tok_start = ftell(f); if (fread(toks.data(), 4, toks.size(), f) != toks.size()) die("short token read");
+    int32_t file_chunks; fseek(f, 16, SEEK_SET);  // header: magic[8], n_ctx, n_vocab, n_chunk
+    if (fread(&file_chunks, 4, 1, f) != 1) die("bad header");
+    fseek(f, tok_start + (long)file_chunks * n_ctx * 4, SEEK_SET);
+    const int first = n_ctx / 2, nscore = n_ctx - 1 - first, nv = 2 * ((n_vocab + 1) / 2) + 4;
+    std::vector<uint16_t> base((size_t)nscore * nv);
+    double s_nll = 0, s_nll2 = 0, s_nllb = 0, s_nllb2 = 0, s_kld = 0, s_kld2 = 0, s_dp2 = 0; long cnt = 0, same = 0;
+    std::vector<float> klds;
+    int c0 = getenv("OURS_KLD_FIRST") ? atoi(getenv("OURS_KLD_FIRST")) : 0;  // debugging: start at this chunk
+    fseek(f, (long)c0 * base.size() * 2, SEEK_CUR);
+    for (int c = c0; c < n_chunk; c++) {
+      if (fread(base.data(), 2, base.size(), f) != base.size()) die("short log-prob read");
+      const int32_t* t = &toks[(size_t)c * n_ctx];
+      for (int i = 0; i < (int)n_ctx - 1; i++) {
+        e.feed(i == 0 && bos >= 0 ? bos : t[i], i);
+        if (getenv("OURS_DEBUG")) {
+          bool bad = false; for (uint32_t v = 0; v < NV && !bad; v++) bad = !std::isfinite(e.rb_logits[v]);
+          if (bad) { fprintf(stderr, "chunk %d pos %d token %d: non-finite logits\n", c, i, t[i]); exit(2); }
+        }
+        if (i < first) continue;
+        const float* lo = e.rb_logits;
+        const uint16_t* b = &base[(size_t)(i - first) * nv];
+        float scale, minlp; memcpy(&scale, b, 4); memcpy(&minlp, b + 2, 4); b += 4;
+        int tok = t[i + 1], imax = 0; float mx = lo[0];
+        for (int v = 1; v < n_vocab; v++) if (lo[v] > mx) { mx = lo[v]; imax = v; }
+        double se = 0; for (int v = 0; v < n_vocab; v++) se += expf(lo[v] - mx);
+        float lse = log(se), nll = mx + lse - lo[tok], nllb = -(scale * b[tok] + minlp);
+        double kl = 0; int imb = 0; float pbmax = 0;
+        for (int v = 0; v < n_vocab; v++) {
+          float plb = scale * b[v] + minlp;
+          if (v == 0 || plb > pbmax) { pbmax = plb; imb = v; }
+          if (plb > -16.f) kl += expf(plb) * (plb - lo[v] + mx + lse);
+        }
+        double dp = expf(-nll) - expf(-nllb);
+        s_nll += nll; s_nll2 += (double)nll * nll; s_nllb += nllb; s_nllb2 += (double)nllb * nllb;
+        s_kld += kl; s_kld2 += kl * kl; s_dp2 += dp * dp; cnt++; same += imax == imb; klds.push_back(kl);
+      }
+      fprintf(stderr, "chunk %d/%d  mean KLD %.6f  same top %.3f%%\n", c + 1, n_chunk, s_kld / cnt, 100.0 * same / cnt);
+    }
+    fclose(f);
+    std::sort(klds.begin(), klds.end());
+    auto pct = [&](double fr) { double p = fr * (klds.size() - 1); size_t ip = p; p -= ip; return (1 - p) * klds[ip] + p * klds[std::min(ip + 1, klds.size() - 1)]; };
+    double ppl = exp(s_nll / cnt), pplb = exp(s_nllb / cnt);
+    printf("{\"positions\": %ld, \"ppl\": %.6f, \"ppl_base\": %.6f, \"ppl_ratio\": %.6f, \"mean_kld\": %.6f, \"kld_p99\": %.6f, \"max_kld\": %.6f, "
+           "\"rms_dp_pct\": %.3f, \"same_top_p_pct\": %.3f}\n", cnt, ppl, pplb, ppl / pplb, s_kld / cnt, pct(0.99), klds.back(), 100 * sqrt(s_dp2 / cnt), 100.0 * same / cnt);
+  } else if (cmd == "determinism") {  // ours determinism <model> <n_tokens> [passes]: the same input must give bit-identical logits
+    uint32_t n = atoi(argv[3]), passes = argc > 4 ? atoi(argv[4]) : 3; std::vector<uint64_t> h0(n);
+    for (uint32_t ps = 0; ps < passes; ps++) {
+      uint32_t diff = 0, first = UINT32_MAX;
+      for (uint32_t i = 0; i < n; i++) {
+        e.feed((i * 7919u + 13u) % (NV - 1000), i);
+        uint64_t h = 1469598103934665603ull; const uint8_t* b = (const uint8_t*)e.rb_logits;
+        for (size_t j = 0; j < (size_t)NV * 4; j++) h = (h ^ b[j]) * 1099511628211ull;
+        if (ps == 0) h0[i] = h; else if (h != h0[i]) { diff++; if (first == UINT32_MAX) first = i; }
+      }
+      if (ps) printf("pass %u: %u of %u positions differ from pass 0 (first at %d)\n", ps, diff, n, first == UINT32_MAX ? -1 : (int)first);
+      fflush(stdout);
+    }
   } else if (cmd == "profile") {  // ours profile <model> <n_prompt>: per-stage GPU time of one token, summed by kind
     uint32_t np = atoi(argv[3]);
     for (uint32_t i = 0; i < np; i++) e.feed(1000 + i, i);

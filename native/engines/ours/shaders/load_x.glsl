@@ -11,7 +11,7 @@ void load_x(uint64_t xa, uint64_t ga, uint slice) {
     if (subgroupElect()) red[gl_SubgroupID] = ss;
     barrier();
     float tot = 0.0; for (uint s = 0; s < gl_NumSubgroups; s++) tot += red[s];
-    float sc = inversesqrt(tot / float(K) + 1e-6);
+    float sc = inversesqrt(tot / float(K) + pc.f0);
     V4 G = V4(ga);
     for (uint i = tid; i < K / 4; i += WG) xs[i] *= sc * G.v[i];
   }
