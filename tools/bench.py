@@ -85,6 +85,18 @@ def run_llamacpp(model, workload, extra):
                                                   "type_k", "type_v", "flash_attn", "model_type", "model_size")}}
 
 
+def run_ours(model, workload, extra):
+    kind, n = workload[:2], int(workload[2:])
+    if kind != "tg": raise SystemExit("ours v1: only tg workloads (fast prefill is Step 3)")
+    t0 = time.time()
+    p = subprocess.run([str(ROOT / "build/native/engines/ours/ours"), "bench", model, "1", str(n), *extra], capture_output=True, text=True)
+    if p.returncode != 0: raise RuntimeError(f"ours failed: {p.stderr[-2000:]}")
+    r = json.loads(p.stdout.strip().splitlines()[-1])
+    commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    return {"tok_s": r["tok_s"], "seconds": r["seconds"], "tokens": n, "process_wall_s": time.time() - t0,
+            "engine_info": {"build_commit": commit, "dirty": bool(subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"], capture_output=True, text=True).stdout.strip())}}
+
+
 def cmd_llamacpp(a):
     session = a.session or time.strftime("%Y%m%d-%H%M%S")
     out = ROOT / "results/raw" / session; out.mkdir(parents=True, exist_ok=True)
@@ -97,9 +109,9 @@ def cmd_llamacpp(a):
         for rep in range(a.reps):
             waited = cooldown(start_c)
             s = Sampler(); s.start()
-            res = run_llamacpp(a.model, wl, a.extra)
+            res = (run_ours if a.cmd == "ours" else run_llamacpp)(a.model, wl, a.extra)
             s.stop.set(); s.join()
-            rec = {"engine": "llamacpp-vulkan", "tag": a.tag, "model": Path(a.model).name, "model_sha256": model_sha,
+            rec = {"engine": "ours-vulkan" if a.cmd == "ours" else "llamacpp-vulkan", "tag": a.tag, "model": Path(a.model).name, "model_sha256": model_sha,
                    "workload": wl, "rep": rep, "extra_args": a.extra, "cooldown_s": round(waited, 1),
                    "start_gpu": s.samples[0] if s.samples else None, **res, "telemetry": busy_stats(s.samples)}
             rec["energy_j_per_tok"] = rec["telemetry"]["power_w_mean"] / res["tok_s"]
@@ -128,9 +140,10 @@ def summarize(out):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest="cmd", required=True)
-    l = sub.add_parser("llamacpp"); l.add_argument("--model", required=True); l.add_argument("--tag", required=True)
-    l.add_argument("--workloads", default="pp512,pp2048,pp8192,tg128,tg512"); l.add_argument("--reps", type=int, default=5)
-    l.add_argument("--session"); l.add_argument("--start-temp", type=float); l.add_argument("extra", nargs="*")
+    for eng in ("llamacpp", "ours"):
+        l = sub.add_parser(eng); l.add_argument("--model", required=True); l.add_argument("--tag", required=True)
+        l.add_argument("--workloads", default="pp512,pp2048,pp8192,tg128,tg512"); l.add_argument("--reps", type=int, default=5)
+        l.add_argument("--session"); l.add_argument("--start-temp", type=float); l.add_argument("extra", nargs="*")
     s = sub.add_parser("summary"); s.add_argument("dir")
     a = ap.parse_args()
-    cmd_llamacpp(a) if a.cmd == "llamacpp" else summarize(a.dir)
+    summarize(a.dir) if a.cmd == "summary" else cmd_llamacpp(a)

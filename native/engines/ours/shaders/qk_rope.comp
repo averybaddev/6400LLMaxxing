@@ -1,0 +1,27 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x = 128) in;
+// Workgroups 0-31: Q heads, 32-39: K heads (per-head RMSNorm + NEOX RoPE), 40-47: copy V heads into the cache.
+// a0 = q, a1 = k, a2 = v, a3 = q_norm w, a4 = k_norm w, a5 = K cache (this layer), a6 = V cache (this layer), a7 = state, u0 = max ctx.
+shared float t[128];
+shared float red[2];
+void main() {
+  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, pos = U32(pc.a7).v[1];
+  if (h >= 40) { F16(pc.a6).v[((h - 40) * pc.u0 + pos) * 128 + d] = float16_t(F32(pc.a2).v[(h - 40) * 128 + d]); return; }
+  bool isq = h < 32;
+  F32 src = F32(isq ? pc.a0 : pc.a1); uint idx = (isq ? h : h - 32) * 128 + d;
+  float x = src.v[idx];
+  float ss = subgroupAdd(x * x);
+  if (subgroupElect()) red[gl_SubgroupID] = ss;
+  barrier();
+  x *= inversesqrt((red[0] + red[1]) / 128.0 + 1e-6) * F32(isq ? pc.a3 : pc.a4).v[d];
+  t[d] = x;
+  barrier();
+  uint i = d & 63u;
+  float theta = float(pos) * exp2(-float(2 * i) / 128.0 * log2(5000000.0));
+  float ang = fract(theta * 0.15915494309189535) * 6.283185307179586;  // range-reduce: GPU sin/cos lose accuracy on big angles
+  float c = cos(ang), s = sin(ang), o = t[d ^ 64u];
+  float y = d < 64 ? x * c - o * s : o * s + x * c;
+  if (isq) src.v[idx] = y;
+  else F16(pc.a5).v[((h - 32) * pc.u0 + pos) * 128 + d] = float16_t(y);
+}

@@ -1,0 +1,56 @@
+#version 460
+#include "common.glsl"
+layout(constant_id = 0) const uint WG = 256;
+layout(constant_id = 1) const uint K = 2560;
+#ifndef TPR
+#define TPR 8u
+#endif
+layout(constant_id = 3) const uint NR = 2;
+layout(constant_id = 4) const bool IN_NORM = false;
+layout(constant_id = 5) const bool DUAL = false;  // unused for Q6_K
+layout(constant_id = 6) const bool OUT_ADD = false;
+layout(local_size_x_id = 0) in;
+#include "load_x.glsl"
+// Weights: a0 = q stream [row][block][4 units][3] uvec4 (ql lo, ql hi, qh for 16 positions), a1 = int8 scales [row][block] uvec4,
+// a2 = f16 d [row][block]. a4 = input, a5 = norm weight, a6 = output, u0 = rows.
+
+float unit(uvec4 A, uvec4 B, uvec4 C, uvec4 sc, float d, uint n, uint lh, uint x4) {
+  float tot = 0.0;
+  for (uint g = 0; g < 4; g++) {
+    uint k = 8 * n + lh + 2 * g;
+    float s = float(bitfieldExtract(int(sc[k >> 2]), int(8 * (k & 3)), 8));
+    float dq = 0.0, sx = 0.0;
+    for (uint c = 0; c < 4; c++) {
+      uint src = (g & 1) == 0 ? A[c] : B[c];
+      uint lo = (g < 2 ? src : src >> 4) & 0x0F0F0F0Fu;
+      uint q = lo | (((C[c] >> (2 * g)) & 0x03030303u) << 4);
+      vec4 x = xs[x4 + 8 * g + c];
+      dq += dot(b4(q), x); sx += dot(x, vec4(1.0));
+    }
+    tot += s * (dq - 32.0 * sx);
+  }
+  return d * tot;
+}
+
+void main() {
+  load_x(pc.a4, pc.a5);
+  const uint NB = K / 256, CH = NB * 4;
+  uint tid = gl_LocalInvocationID.x, lane = tid % TPR;
+  uint row0 = (gl_WorkGroupID.x * (WG / TPR) + tid / TPR) * NR;
+  U4 Q = U4(pc.a0), S = U4(pc.a1); F16 D = F16(pc.a2);
+  float acc[NR];
+  for (uint r = 0; r < NR; r++) acc[r] = 0.0;
+  for (uint c = lane; c < CH; c += TPR) {
+    uint b = c >> 2, uu = c & 3, n = uu >> 1, lh = uu & 1, x4 = (b * 256 + 128 * n + 16 * lh) / 4;
+    for (uint r = 0; r < NR; r++) {
+      uint blk = (row0 + r) * NB + b, qi = (blk * 4 + uu) * 3;
+      acc[r] += unit(Q.v[qi], Q.v[qi + 1], Q.v[qi + 2], S.v[blk], float(D.v[blk]), n, lh, x4);
+    }
+  }
+  F32 O = F32(pc.a6);
+  for (uint r = 0; r < NR; r++) {
+    float v = subgroupClusteredAdd(acc[r], TPR);
+    uint row = row0 + r;
+    if (lane == 0 && row < pc.u0) O.v[row] = OUT_ADD ? O.v[row] + v : v;
+  }
+}

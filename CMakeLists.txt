@@ -1,3 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
 project(rx6400_llm CXX)
+find_package(Vulkan REQUIRED)
 add_subdirectory(native/micro)
+add_subdirectory(native/engines/ours)

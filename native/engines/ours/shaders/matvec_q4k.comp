@@ -1,0 +1,55 @@
+#version 460
+#include "common.glsl"
+layout(constant_id = 0) const uint WG = 256;
+layout(constant_id = 1) const uint K = 2560;
+#ifndef TPR
+#define TPR 16u  // threads per row (compile-time: clustered reductions need a constant)
+#endif
+layout(constant_id = 3) const uint NR = 2;       // rows per thread group (activations reused across them)
+layout(constant_id = 4) const bool IN_NORM = false;
+layout(constant_id = 5) const bool DUAL = false; // out = silu(W0 x) * (W2 x)
+layout(constant_id = 6) const bool OUT_ADD = false;
+layout(local_size_x_id = 0) in;
+#include "load_x.glsl"
+// Weights: a0 = qs stream [row][block][8] uvec4, a1 = header stream [row][block] uvec4 (d, dmin, 12 scale bytes); a2/a3 second matrix.
+// a4 = input, a5 = norm weight, a6 = output, u0 = rows.
+
+uint byte_at(uvec4 h, uint k) { return (h[1 + (k >> 2)] >> (8 * (k & 3))) & 0xFFu; }
+vec2 scale_min(uvec4 h, uint s) {
+  if (s < 4) return vec2(byte_at(h, s) & 63u, byte_at(h, s + 4) & 63u);
+  return vec2((byte_at(h, s + 4) & 0xFu) | ((byte_at(h, s - 4) >> 6) << 4), (byte_at(h, s + 4) >> 4) | ((byte_at(h, s) >> 6) << 4));
+}
+float chunk(uvec4 q, uvec4 h, uint j, vec4 xl[4], vec4 xh[4], float sl, float sh) {
+  vec2 dm = unpackHalf2x16(h.x), a = scale_min(h, 2 * j), b = scale_min(h, 2 * j + 1);
+  float dl = 0.0, dh = 0.0;
+  for (uint c = 0; c < 4; c++) { dl += dot(b4(q[c] & 0x0F0F0F0Fu), xl[c]); dh += dot(b4((q[c] >> 4) & 0x0F0F0F0Fu), xh[c]); }
+  return dm.x * (a.x * dl + b.x * dh) - dm.y * (a.y * sl + b.y * sh);
+}
+
+void main() {
+  load_x(pc.a4, pc.a5);
+  const uint NB = K / 256, CH = K / 32;
+  uint tid = gl_LocalInvocationID.x, lane = tid % TPR;
+  uint row0 = (gl_WorkGroupID.x * (WG / TPR) + tid / TPR) * NR;
+  U4 Q = U4(pc.a0), H = U4(pc.a1), Q2 = U4(pc.a2), H2 = U4(pc.a3);
+  float acc[NR], acc2[NR];
+  for (uint r = 0; r < NR; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
+  for (uint c = lane; c < CH; c += TPR) {
+    uint b = c >> 3, i = c & 7, j = i >> 1, x4 = (b * 256 + 64 * j + 16 * (i & 1)) / 4;
+    vec4 xl[4], xh[4];
+    for (uint k = 0; k < 4; k++) { xl[k] = xs[x4 + k]; xh[k] = xs[x4 + 8 + k]; }
+    float sl = dot(xl[0] + xl[1] + xl[2] + xl[3], vec4(1.0)), sh = dot(xh[0] + xh[1] + xh[2] + xh[3], vec4(1.0));
+    for (uint r = 0; r < NR; r++) {
+      uint blk = (row0 + r) * NB + b;
+      acc[r] += chunk(Q.v[blk * 8 + i], H.v[blk], j, xl, xh, sl, sh);
+      if (DUAL) acc2[r] += chunk(Q2.v[blk * 8 + i], H2.v[blk], j, xl, xh, sl, sh);
+    }
+  }
+  F32 O = F32(pc.a6);
+  for (uint r = 0; r < NR; r++) {
+    float v = subgroupClusteredAdd(acc[r], TPR);
+    if (DUAL) v = v / (1.0 + exp(-v)) * subgroupClusteredAdd(acc2[r], TPR);
+    uint row = row0 + r;
+    if (lane == 0 && row < pc.u0) O.v[row] = OUT_ADD ? O.v[row] + v : v;
+  }
+}

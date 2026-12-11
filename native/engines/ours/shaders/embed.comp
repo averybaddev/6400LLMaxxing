@@ -1,0 +1,17 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x = 256) in;
+// Dequantizes one row of the Q6_K token_embd (repacked like matvec_q6k) into x. a0/a1/a2 = q/scales/d, a3 = x, a7 = state.
+void main() {
+  U4 Q = U4(pc.a0), S = U4(pc.a1); F16 D = F16(pc.a2); F32 X = F32(pc.a3); U32 St = U32(pc.a7);
+  uint row = St.v[0];
+  for (uint e = gl_LocalInvocationID.x; e < 2560; e += 256) {
+    uint b = e >> 8, y = e & 255, n = y >> 7, rem = y & 127, g = rem >> 5, l = rem & 31, lh = l >> 4, t = l & 15;
+    uint blk = row * 10 + b, qi = (blk * 4 + 2 * n + lh) * 3;
+    uint src = Q.v[qi + (g & 1)][t >> 2] >> (8 * (t & 3));
+    uint q = ((g < 2 ? src : src >> 4) & 0xFu) | (((Q.v[qi + 2][t >> 2] >> (8 * (t & 3) + 2 * g)) & 3u) << 4);
+    uint k = 8 * n + lh + 2 * g;
+    float s = float(bitfieldExtract(int(S.v[blk][k >> 2]), int(8 * (k & 3)), 8));
+    X.v[e] = float(D.v[blk]) * s * (float(q) - 32.0);
+  }
+}
