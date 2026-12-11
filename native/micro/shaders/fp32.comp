@@ -1,0 +1,9 @@
+#version 450
+#include "common.glsl"
+layout(std430,binding=1) writeonly buffer B{float b[];};
+void main(){  // 16 independent FMA chains = 32 flop per iteration
+  float x=float(gl_GlobalInvocationID.x)*1e-7;
+  vec4 a=vec4(x),c=vec4(x+.1),d=vec4(x+.2),e=vec4(x+.3); const vec4 k=vec4(0.9999),m=vec4(1e-4);
+  for(uint it=0;it<p.iters;it++){ a=fma(a,k,m); c=fma(c,k,m); d=fma(d,k,m); e=fma(e,k,m); }
+  vec4 s=a+c+d+e; float t=s.x+s.y+s.z+s.w; if(t==-1.0) b[gl_GlobalInvocationID.x]=t;  // use every lane or the compiler drops chains
+}

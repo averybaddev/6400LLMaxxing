@@ -1,0 +1,11 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+layout(std430,binding=1) writeonly buffer B{float b[];};
+void main(){  // 32 half chains (packed pairs) = 64 flop per iteration
+  float16_t x=float16_t(float(gl_GlobalInvocationID.x&255u)*1e-3);
+  f16vec4 a=f16vec4(x),c=a+f16vec4(.1hf),d=a+f16vec4(.2hf),e=a+f16vec4(.3hf),g=a+f16vec4(.4hf),h=a+f16vec4(.5hf),q=a+f16vec4(.6hf),r=a+f16vec4(.7hf);
+  const f16vec4 k=f16vec4(.999hf),m=f16vec4(1e-3hf);
+  for(uint it=0;it<p.iters;it++){ a=fma(a,k,m); c=fma(c,k,m); d=fma(d,k,m); e=fma(e,k,m); g=fma(g,k,m); h=fma(h,k,m); q=fma(q,k,m); r=fma(r,k,m); }
+  f16vec4 s=a+c+d+e+g+h+q+r; float t=float(s.x)+float(s.y)+float(s.z)+float(s.w); if(t==-1.0) b[gl_GlobalInvocationID.x]=t;
+}

@@ -1,0 +1,15 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#include "common.glsl"
+layout(std430,binding=1) writeonly buffer B{int b[];};
+void main(){  // 16 independent int8x4 dot-accumulate chains = 16*8 int ops per iteration
+  int x=int(gl_GlobalInvocationID.x); const int k=0x01ff7f02;
+  ivec4 a=ivec4(x,x+1,x+2,x+3),c=a+4,d=a+8,e=a+12;
+  for(uint it=0;it<p.iters;it++){
+    a.x+=dotPacked4x8EXT(a.x,k); a.y+=dotPacked4x8EXT(a.y,k); a.z+=dotPacked4x8EXT(a.z,k); a.w+=dotPacked4x8EXT(a.w,k);
+    c.x+=dotPacked4x8EXT(c.x,k); c.y+=dotPacked4x8EXT(c.y,k); c.z+=dotPacked4x8EXT(c.z,k); c.w+=dotPacked4x8EXT(c.w,k);
+    d.x+=dotPacked4x8EXT(d.x,k); d.y+=dotPacked4x8EXT(d.y,k); d.z+=dotPacked4x8EXT(d.z,k); d.w+=dotPacked4x8EXT(d.w,k);
+    e.x+=dotPacked4x8EXT(e.x,k); e.y+=dotPacked4x8EXT(e.y,k); e.z+=dotPacked4x8EXT(e.z,k); e.w+=dotPacked4x8EXT(e.w,k);
+  }
+  ivec4 s=a+c+d+e; int t=s.x+s.y+s.z+s.w; if(t==12345) b[gl_GlobalInvocationID.x]=t;
+}
