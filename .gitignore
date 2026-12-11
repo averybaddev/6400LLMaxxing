@@ -1,3 +1,4 @@
 build/
 *.gguf
 *.safetensors
+native/engines/llamacpp/src/

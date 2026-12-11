@@ -14,7 +14,7 @@ Source: `results/gpu_facts.json` (`native/micro/vkmicro`, Vulkan, Mesa RADV 26.2
 | int4 `dot8` | | not reachable from Vulkan/SPIR-V (only 4x8 packed is exposed) |
 | LDS per workgroup | 64 KB | 64 KB; wave32 and wave64 both selectable |
 | Matrix units | none | none (no `VK_KHR_cooperative_matrix` on RADV for this chip) |
-| VRAM total / free beside idle lane | 4 GB | 4080 MiB / 1805 MiB budget |
+| VRAM total / free | 4 GB | 4080 MiB; **4020 MiB free with nothing loaded** (no display on this card); 1805 MiB beside the idle gpu2 lane |
 | ROCm/HIP | | not installed, not tested yet |
 
 Consequences:
