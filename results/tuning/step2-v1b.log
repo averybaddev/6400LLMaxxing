@@ -1,0 +1,14 @@
+ours-v1b-q4_k_m tg128 r0: 44.08 tok/s  40.3 W  sclk 2310  54C  wait 0s
+ours-v1b-q4_k_m tg128 r1: 44.08 tok/s  40.2 W  sclk 2309  54C  wait 2s
+ours-v1b-q4_k_m tg128 r2: 44.07 tok/s  40.3 W  sclk 2308  54C  wait 2s
+ours-v1b-q4_k_m tg128 r3: 44.09 tok/s  40.3 W  sclk 2309  54C  wait 2s
+ours-v1b-q4_k_m tg128 r4: 44.07 tok/s  40.2 W  sclk 2308  54C  wait 2s
+ours-v1b-q4_k_m tg512 r0: 43.59 tok/s  40.8 W  sclk 2309  55C  wait 2s
+ours-v1b-q4_k_m tg512 r1: 43.61 tok/s  40.8 W  sclk 2309  56C  wait 2s
+ours-v1b-q4_k_m tg512 r2: 43.60 tok/s  40.8 W  sclk 2309  56C  wait 2s
+ours-v1b-q4_k_m tg512 r3: 43.61 tok/s  40.8 W  sclk 2310  57C  wait 2s
+ours-v1b-q4_k_m tg512 r4: 43.61 tok/s  40.8 W  sclk 2310  57C  wait 2s
+ours-v1-q4_k_m           tg128    n=5 median    43.79 tok/s [43.79-43.81]  40.2 W  0.917 J/tok  VRAM 3013 MiB
+ours-v1-q4_k_m           tg512    n=5 median    41.35 tok/s [41.35-41.36]  39.5 W  0.956 J/tok  VRAM 3013 MiB
+ours-v1b-q4_k_m          tg128    n=5 median    44.08 tok/s [44.07-44.09]  40.3 W  0.913 J/tok  VRAM 3013 MiB
+ours-v1b-q4_k_m          tg512    n=5 median    43.61 tok/s [43.59-43.61]  40.8 W  0.936 J/tok  VRAM 3013 MiB
