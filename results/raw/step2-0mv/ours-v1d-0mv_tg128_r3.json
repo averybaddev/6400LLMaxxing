@@ -1,0 +1,38 @@
+{
+ "engine": "ours-vulkan",
+ "tag": "ours-v1d-0mv",
+ "model": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+ "model_sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+ "workload": "tg128",
+ "rep": 3,
+ "extra_args": [],
+ "cooldown_s": 2.0,
+ "start_gpu": {
+  "t": 1797059086.498099,
+  "power_w": 10.0,
+  "edge_c": 52.0,
+  "junction_c": 53.0,
+  "sclk_mhz": 0,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ },
+ "tok_s": 44.38,
+ "seconds": 2.8844,
+ "tokens": 128,
+ "process_wall_s": 5.189548969268799,
+ "engine_info": {
+  "build_commit": "9c8d441",
+  "dirty": true
+ },
+ "telemetry": {
+  "power_w_mean": 41.93939393939394,
+  "sclk_mhz_mean": 2257.787878787879,
+  "sclk_mhz_min": 2248,
+  "edge_c_max": 56.0,
+  "junction_c_max": 67.0,
+  "vram_used_mib_peak": 3012,
+  "n_busy_samples": 33
+ },
+ "energy_j_per_tok": 0.9450066232400617
+}

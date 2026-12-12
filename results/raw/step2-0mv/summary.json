@@ -1,0 +1,46 @@
+[
+ {
+  "tag": "ours-v1d-0mv",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 44.38,
+  "min": 44.38,
+  "max": 44.4,
+  "power_w": 41.84848484848485,
+  "j_per_tok": 0.9429581984787032,
+  "vram_peak_mib": 3012
+ },
+ {
+  "tag": "ours-v1d-0mv",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 43.83,
+  "min": 43.82,
+  "max": 43.85,
+  "power_w": 42.221311475409834,
+  "j_per_tok": 0.9633298665928426,
+  "vram_peak_mib": 3013
+ },
+ {
+  "tag": "q4_k_m-fa1-0mv",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 43.013164,
+  "min": 43.008477,
+  "max": 43.019058,
+  "power_w": 38.54838709677419,
+  "j_per_tok": 0.8960769688814244,
+  "vram_peak_mib": 2551
+ },
+ {
+  "tag": "q4_k_m-fa1-0mv",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 42.470755,
+  "min": 42.45884,
+  "max": 42.480744,
+  "power_w": 39.68595041322314,
+  "j_per_tok": 0.9343435810069844,
+  "vram_peak_mib": 2825
+ }
+]

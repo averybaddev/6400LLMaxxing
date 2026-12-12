@@ -25,16 +25,14 @@ void main() {
   // Scores: 16 lanes per position, one 16-byte load each (8 halves), 16 positions in flight per pass.
   U4 Kc = U4(pc.a1);
   uint g = tid / 16, l = tid % 16;
-  // Uniform trip count for the whole workgroup: every lane stays active through the subgroup reductions
-  // (reductions with lanes that already left the loop gave run-to-run differences).
-  for (uint pb = p0; pb < p1; pb += 16) {
-    uint p = pb + g; bool ok = p < p1;
-    uvec4 u = ok ? Kc.v[(kvh * pc.u0 + p) * 16 + l] : uvec4(0);
+  // Each 16-lane cluster handles one position, so lanes leave the loop a whole cluster at a time (clustered reduction stays valid).
+  for (uint p = p0 + g; p < p1; p += 16) {
+    uvec4 u = Kc.v[(kvh * pc.u0 + p) * 16 + l];
     vec4 k0 = vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y)), k1 = vec4(unpackHalf2x16(u.z), unpackHalf2x16(u.w));
-    for (uint hh = 0; hh < G; hh++) {
-      float s = subgroupClusteredAdd(dot(k0, qv[hh][2 * l]) + dot(k1, qv[hh][2 * l + 1]), 16) * 0.08838834764831845;  // 1/sqrt(128)
-      if (ok && l == 0) sc[hh][p - p0] = s;
-    }
+    vec4 s = vec4(0);
+    for (uint hh = 0; hh < G; hh++) s[hh] = dot(k0, qv[hh][2 * l]) + dot(k1, qv[hh][2 * l + 1]);
+    s = subgroupClusteredAdd(s, 16) * 0.08838834764831845;  // 1/sqrt(128)
+    if (l == 0) for (uint hh = 0; hh < G; hh++) sc[hh][p - p0] = s[hh];
   }
   barrier();
   // Softmax pieces: wave w handles query head w.

@@ -1,0 +1,19 @@
+qwen3: 36 layers, d 2560, ffn 9728, heads 32/8, vocab 151936, eps 1e-06, rope neox base 5e+06 scaling none, qk-norm 1, bos -1
+weights 2375.9 MiB, KV cache 576.0 MiB (ctx 4096)
+tuning: ./build/native/engines/ours/../../../../models/tune/Qwen3-4B-Instruct-2507-Q4_K_M.cfg
+loaded in 1.69 s
+chunk 1/100  mean KLD 0.028410  same top 96.471%
+chunk 2/100  mean KLD 0.022807  same top 95.686%
+chunk 3/100  mean KLD 0.024851  same top 95.033%
+chunk 4/100  mean KLD 0.025751  same top 93.824%
+chunk 5/100  mean KLD 0.026501  same top 93.176%
+chunk 6/100  mean KLD 0.025804  same top 93.203%
+chunk 7/100  mean KLD 0.029020  same top 93.053%
+chunk 8/100  mean KLD 0.028155  same top 92.990%
+chunk 9/100  mean KLD 0.027544  same top 92.898%
+chunk 10/100  mean KLD 0.026856  same top 92.980%
+chunk 11/100  mean KLD 0.026345  same top 93.119%
+chunk 12/100  mean KLD 0.026149  same top 93.105%
+chunk 13/100  mean KLD 0.025689  same top 93.062%
+chunk 14/100  mean KLD 0.025315  same top 93.305%
+chunk 14 pos 257 token 21998: non-finite logits
