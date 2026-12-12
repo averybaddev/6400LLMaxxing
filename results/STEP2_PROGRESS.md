@@ -73,6 +73,15 @@ Ministral-14B-Q1_0 is our own requantization of the Q4_K_M file: a valid speed t
 | Ministral-3-14B Q1_0 (2.2 GiB) | 18.66 / 18.55 | **45.64 / 45.04** | 2.45× | 2.23 → 0.86 |
 | Ternary-Bonsai-8B Q2_0 (g64) | 48.82 / 48.15 | **54.25 / 53.53** | +11% | 0.83 → 0.72 |
 
+Quality vs llama.cpp on the same file (wikitext-2, 100 chunks × 512, 25,500 positions; base = llama.cpp's own logits, stored in /mnt/ssd1tb/models/ref-kld):
+
+| Model | PPL llama.cpp | PPL ours | ratio | mean KLD | same top-1 |
+|---|---|---|---|---|---|
+| Bonsai-8B Q1_0 | 14.461 | 14.474 | 1.0010 | 0.00027 | 99.11% |
+| Ternary-Bonsai-8B Q2_0 | 11.755 | 11.764 | 1.0007 | 0.00021 | 99.35% |
+
+The engines differ ~100× less than 4-bit quantization differs from F16 (0.025). The 0.07-0.1% PPL gap is the int8 input rounding (llama.cpp keeps these types' activations in float); it's well inside the ±0.22-0.29 PPL error bar.
+
 The tuned launch shapes matter much more here (untuned: 32 tok/s on Bonsai-8B): with tiny weights, the per-workgroup input load + int8 quantization is a large part of the work, and bigger row blocks spread it.
 
 ## Where the time goes (22.1 ms GPU per token at short context; ideal 19.6 ms)
