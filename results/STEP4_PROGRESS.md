@@ -85,8 +85,7 @@ PPL 10.879, mean KLD **0.02536**, same top-1 92.46% (llama.cpp 10.878 / 0.02553 
 Decode reads 3.55 GB per token in 30.2 ms: 117 GB/s, 92% of the measured 127 GB/s.
 
 Quality against llama.cpp on the same file (KLD base = llama.cpp's own logits): mean KLD 0.00153, same top-1 98.36%, PPL
-11.163 vs 11.072 (+0.8%). That is a larger gap than on the 1-2 bit models (0.0002-0.0003) or Shieldstral (0.0008):
-see section 4.
+11.163 vs 11.072 (+0.8%). Section 4: against the F16 reference both engines are equal (KLD 0.15816 vs 0.15815).
 
 ## 3. int8 KV cache (`OURS_KV8=1`)
 
@@ -100,12 +99,25 @@ int8 per dimension with an f16 scale per 32 dims (absmax / 127, like llama.cpp's
 | ours int8 KV | 10.872 | 0.02566 | 92.46% |
 | llama.cpp q8_0 KV | 10.875 | 0.02543 | 92.42% |
 
-Qwen3-8B vs llama.cpp same file with int8 KV: KLD 0.00267, PPL ratio 1.0063. Speed is unchanged at these contexts; the
+Qwen3-8B vs F16 with int8 KV: KLD 0.15756 (f16 KV 0.15816, llama.cpp 0.15815). Speed is unchanged at these contexts; the
 KV cache is half the size (Qwen3-8B at 4096 tokens: 306 MiB instead of 576).
 
-## 4. Open: the Qwen3-8B Q3_K_S gap
+## 4. Qwen3-8B Q3_K_S quality against F16
 
-QGAP
+Resolved: not a gap. Scored against an F16 reference (Qwen3-8B BF16, computed with llama.cpp on the RTX 5060 Ti + CPU,
+PPL 10.341 on its own; `/mnt/ssd1tb/models/ref-kld/Qwen3-8B-F16-wt2-c512-100.kld`), both engines on the RX 6400:
+
+| Qwen3-8B Q3_K_S vs F16 | PPL | mean KLD | KLD p99 | same top-1 |
+|---|---|---|---|---|
+| llama.cpp (FA, f16 KV) | 11.1627 | 0.158149 | 1.681 | 83.50% |
+| ours (prefill path, f16 KV) | 11.1629 | 0.158157 | 1.692 | 83.56% |
+| ours, int8 KV | 11.1421 | 0.157560 | 1.674 | 83.57% |
+| ours, verify path (speculative, 4 tokens per pass) | 11.1658 | 0.158060 | 1.698 | 83.60% |
+
+Equal quality. The 0.8% PPL difference against "llama.cpp on the same file" came from that base file: llama.cpp reports
+PPL 11.07 while writing a KLD base, but 11.16 when it scores the same tokens against the F16 base (both runs n_seq 4 on
+the RX 6400). Our engine gives 11.163 against either file, so the difference is inside llama.cpp's two modes, not ours.
+Lesson: compare engines against a common higher-precision reference, not against each other.
 
 ## Other fixes in this step
 - Q6_K fused gate/up was never implemented (the kernel had no push-constant room for a second matrix): every all-Q6_K

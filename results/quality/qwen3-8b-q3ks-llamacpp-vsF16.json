@@ -1,0 +1,13 @@
+{
+ "tag": "qwen3-8b-q3ks-llamacpp-vsF16",
+ "model": null,
+ "reference": "qwen3-4b-2507-f16-wt2-c512-100.kld",
+ "ppl": 11.162717,
+ "ppl_base": 10.2504,
+ "ppl_ratio": 1.089003,
+ "mean_kld": 0.158149,
+ "kld_p99": 1.6807,
+ "max_kld": 24.771423,
+ "rms_dp_pct": 11.91,
+ "same_top_p_pct": 83.498
+}
