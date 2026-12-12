@@ -33,7 +33,27 @@ in every workgroup).
 
 **Results** (512 tokens, greedy, same token ids for both engines; llama-server with its speculative types):
 
-SPEC_TABLE
+| Qwen3-4B Q4_K_M, tok/s | code edit (1095-token prompt) | summarize (284) | story (34) |
+|---|---|---|---|
+| llama.cpp plain | 39.3 | 41.3 | 41.8 |
+| llama.cpp `ngram-simple` | **193.8** [193.8-193.8] (476 accepted) | 51.6 (152) | 41.8 (0) |
+| llama.cpp `ngram-mod` (fresh server per run) | 144.0 (455) | 42.3 (72) | 41.8 (0) |
+| llama.cpp draft model (`draft-simple`, Qwen3-0.6B Q6_K, n-max 3) | 54.5 (382) | 45.0 (334) | 29.0 (237) |
+| llama.cpp draft model, n-max 8 | 42.6 (450) | 24.5 (389) | 12.3 (276) |
+| ours plain | 42.6 | 44.5 | 45.2 |
+| ours n-gram | 179.9 [179.3-182.3] (439) | 81.2 (258) | 45.6 (10) |
+| ours draft model | 90.7 (435) | 72.7 (348) | 53.1 (184) |
+| ours n-gram, else draft model | 176.2 (440) | **84.2** [83.1-85.6] (333) | **53.1** [52.9-53.9] (182) |
+
+Best per engine: code edit llama.cpp 193.8 vs ours 179.9 (**-7%**: its drafts run up to 16 tokens, ours up to 7, so it
+needs half the verify passes); summarize 51.6 vs **84.2 (+63%)**; story 41.8 (plain; every llama.cpp speculative type is
+equal or slower) vs **53.1 (+27%)**. Our plain decoding is 6-8% faster than llama.cpp's at these context lengths.
+
+Fairness notes: same token ids (`tools/prompts/*.tok`), greedy, 512 tokens, stop at end-of-turn, cooldown before each run.
+llama.cpp's `ngram-mod` keeps an n-gram memory across requests: with the same prompt repeated it replays the previous
+answer (205 / 143 / 84 tok/s on runs 2-5); it now gets a fresh server per run, as does every llama.cpp config.
+llama.cpp's draft model loses speed here because each draft token costs a full decode step of the 0.6B model (about as
+slow as on our side) and its draft length is fixed; ours drafts only when the running acceptance pays for it.
 
 **Quality** (wikitext-2, 100 x 512, KLD vs F16): verify path (`OURS_VERIFY=4`, every logit from batched passes)
 PPL 10.879, mean KLD **0.02536**, same top-1 92.46% (llama.cpp 10.878 / 0.02553 / 92.46%).

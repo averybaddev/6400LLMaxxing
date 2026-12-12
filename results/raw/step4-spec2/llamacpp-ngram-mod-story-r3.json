@@ -1,0 +1,20 @@
+{
+ "engine": "llamacpp",
+ "config": "ngram-mod",
+ "prompt": "story",
+ "rep": 3,
+ "tok_s": 41.87049513212476,
+ "n_gen": 512,
+ "drafted": 0,
+ "accepted": 0,
+ "cooldown_s": 8.0,
+ "gpu": {
+  "power_w_mean": 39.778688524590166,
+  "sclk_mhz_mean": 2301.1311475409834,
+  "sclk_mhz_min": 2276,
+  "edge_c_max": 56.0,
+  "junction_c_max": 65.0,
+  "vram_used_mib_peak": 2948,
+  "n_busy_samples": 122
+ }
+}

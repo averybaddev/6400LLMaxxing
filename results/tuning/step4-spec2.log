@@ -1,0 +1,90 @@
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 0, "tok_s": 90.76, "n_gen": 512, "accepted": 435}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 1, "tok_s": 90.63, "n_gen": 512, "accepted": 435}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 2, "tok_s": 91.35, "n_gen": 512, "accepted": 437}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 3, "tok_s": 90.7, "n_gen": 512, "accepted": 435}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 4, "tok_s": 89.97, "n_gen": 512, "accepted": 435}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 0, "tok_s": 72.73, "n_gen": 502, "accepted": 348}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 1, "tok_s": 72.94, "n_gen": 511, "accepted": 351}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 2, "tok_s": 73.03, "n_gen": 501, "accepted": 347}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 3, "tok_s": 71.99, "n_gen": 512, "accepted": 344}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 4, "tok_s": 71.51, "n_gen": 511, "accepted": 348}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 0, "tok_s": 53.06, "n_gen": 512, "accepted": 184}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 1, "tok_s": 52.87, "n_gen": 512, "accepted": 180}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 2, "tok_s": 54.22, "n_gen": 512, "accepted": 198}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 3, "tok_s": 53.72, "n_gen": 512, "accepted": 193}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 4, "tok_s": 51.38, "n_gen": 512, "accepted": 169}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 0, "tok_s": 176.21, "n_gen": 512, "accepted": 440}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 1, "tok_s": 175.93, "n_gen": 512, "accepted": 440}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 2, "tok_s": 178.3, "n_gen": 512, "accepted": 441}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 3, "tok_s": 176.3, "n_gen": 512, "accepted": 440}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 4, "tok_s": 175.87, "n_gen": 512, "accepted": 440}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 0, "tok_s": 85.56, "n_gen": 506, "accepted": 338}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 1, "tok_s": 85.04, "n_gen": 502, "accepted": 333}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 2, "tok_s": 83.06, "n_gen": 502, "accepted": 325}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 3, "tok_s": 84.22, "n_gen": 506, "accepted": 336}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 4, "tok_s": 83.05, "n_gen": 502, "accepted": 327}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 0, "tok_s": 52.93, "n_gen": 512, "accepted": 181}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 1, "tok_s": 53.0, "n_gen": 512, "accepted": 182}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 2, "tok_s": 53.86, "n_gen": 512, "accepted": 192}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 3, "tok_s": 53.07, "n_gen": 512, "accepted": 183}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 4, "tok_s": 53.23, "n_gen": 512, "accepted": 182}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "code_edit", "rep": 0, "tok_s": 193.81645846885, "n_gen": 512, "accepted": 476}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "code_edit", "rep": 1, "tok_s": 193.75854803183404, "n_gen": 512, "accepted": 476}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "code_edit", "rep": 2, "tok_s": 193.79705314704037, "n_gen": 512, "accepted": 476}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "code_edit", "rep": 3, "tok_s": 193.82498627863234, "n_gen": 512, "accepted": 476}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "code_edit", "rep": 4, "tok_s": 193.79168796731864, "n_gen": 512, "accepted": 476}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "summarize", "rep": 0, "tok_s": 51.558825485911605, "n_gen": 511, "accepted": 152}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "summarize", "rep": 1, "tok_s": 51.619657858834806, "n_gen": 511, "accepted": 152}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "summarize", "rep": 2, "tok_s": 51.57417007806206, "n_gen": 511, "accepted": 152}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "summarize", "rep": 3, "tok_s": 51.566316760559495, "n_gen": 511, "accepted": 152}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "summarize", "rep": 4, "tok_s": 51.59091720659259, "n_gen": 511, "accepted": 152}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "story", "rep": 0, "tok_s": 41.89144377508312, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "story", "rep": 1, "tok_s": 41.909897165742734, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "story", "rep": 2, "tok_s": 41.835828186885145, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "story", "rep": 3, "tok_s": 41.81170870216211, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "story", "rep": 4, "tok_s": 41.79176252464773, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "code_edit", "rep": 0, "tok_s": 143.99911177064521, "n_gen": 512, "accepted": 455}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "code_edit", "rep": 1, "tok_s": 143.98783176022167, "n_gen": 512, "accepted": 455}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "code_edit", "rep": 2, "tok_s": 144.05610689357806, "n_gen": 512, "accepted": 455}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "code_edit", "rep": 3, "tok_s": 144.04278775506637, "n_gen": 512, "accepted": 455}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "code_edit", "rep": 4, "tok_s": 143.98288209774324, "n_gen": 512, "accepted": 455}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "summarize", "rep": 0, "tok_s": 42.25264093764767, "n_gen": 502, "accepted": 72}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "summarize", "rep": 1, "tok_s": 42.239734522003864, "n_gen": 502, "accepted": 72}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "summarize", "rep": 2, "tok_s": 42.25914878940191, "n_gen": 502, "accepted": 72}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "summarize", "rep": 3, "tok_s": 42.258239850684184, "n_gen": 502, "accepted": 72}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "summarize", "rep": 4, "tok_s": 42.28136756340581, "n_gen": 502, "accepted": 72}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "story", "rep": 0, "tok_s": 41.78152839447323, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "story", "rep": 1, "tok_s": 41.93326292484098, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "story", "rep": 2, "tok_s": 41.80135195879417, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "story", "rep": 3, "tok_s": 41.87049513212476, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "story", "rep": 4, "tok_s": 41.81150343283899, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "draft", "prompt": "code_edit", "rep": 0, "tok_s": 54.49808648793, "n_gen": 512, "accepted": 382}
+{"engine": "llamacpp", "config": "draft", "prompt": "code_edit", "rep": 1, "tok_s": 54.493611450526096, "n_gen": 512, "accepted": 382}
+{"engine": "llamacpp", "config": "draft", "prompt": "code_edit", "rep": 2, "tok_s": 54.43882572789557, "n_gen": 512, "accepted": 382}
+{"engine": "llamacpp", "config": "draft", "prompt": "code_edit", "rep": 3, "tok_s": 54.47055051285462, "n_gen": 512, "accepted": 382}
+{"engine": "llamacpp", "config": "draft", "prompt": "code_edit", "rep": 4, "tok_s": 54.42238888087759, "n_gen": 512, "accepted": 382}
+{"engine": "llamacpp", "config": "draft", "prompt": "summarize", "rep": 0, "tok_s": 45.00482791312613, "n_gen": 502, "accepted": 334}
+{"engine": "llamacpp", "config": "draft", "prompt": "summarize", "rep": 1, "tok_s": 45.05056588816112, "n_gen": 502, "accepted": 334}
+{"engine": "llamacpp", "config": "draft", "prompt": "summarize", "rep": 2, "tok_s": 45.03582910332136, "n_gen": 502, "accepted": 334}
+{"engine": "llamacpp", "config": "draft", "prompt": "summarize", "rep": 3, "tok_s": 45.05423234602514, "n_gen": 502, "accepted": 334}
+{"engine": "llamacpp", "config": "draft", "prompt": "summarize", "rep": 4, "tok_s": 45.03034829761015, "n_gen": 502, "accepted": 334}
+{"engine": "llamacpp", "config": "draft", "prompt": "story", "rep": 0, "tok_s": 28.973371940304197, "n_gen": 512, "accepted": 237}
+{"engine": "llamacpp", "config": "draft", "prompt": "story", "rep": 1, "tok_s": 28.96587462855234, "n_gen": 512, "accepted": 237}
+{"engine": "llamacpp", "config": "draft", "prompt": "story", "rep": 2, "tok_s": 28.967457527386575, "n_gen": 512, "accepted": 237}
+{"engine": "llamacpp", "config": "draft", "prompt": "story", "rep": 3, "tok_s": 28.967753108577202, "n_gen": 512, "accepted": 237}
+{"engine": "llamacpp", "config": "draft", "prompt": "story", "rep": 4, "tok_s": 28.963892964868784, "n_gen": 512, "accepted": 237}
+ours      draft        code_edit    90.70 (89.97-91.35)  n 512
+ours      draft        summarize    72.73 (71.51-73.03)  n 511
+ours      draft        story        53.06 (51.38-54.22)  n 512
+ours      ngram+draft  code_edit   176.21 (175.87-178.30)  n 512
+ours      ngram+draft  summarize    84.22 (83.05-85.56)  n 502
+ours      ngram+draft  story        53.07 (52.93-53.86)  n 512
+llamacpp  ngram-simple code_edit   193.80 (193.76-193.82)  n 512
+llamacpp  ngram-simple summarize    51.57 (51.56-51.62)  n 511
+llamacpp  ngram-simple story        41.84 (41.79-41.91)  n 512
+llamacpp  ngram-mod    code_edit   144.00 (143.98-144.06)  n 512
+llamacpp  ngram-mod    summarize    42.26 (42.24-42.28)  n 502
+llamacpp  ngram-mod    story        41.81 (41.78-41.93)  n 512
+llamacpp  draft        code_edit    54.47 (54.42-54.50)  n 512
+llamacpp  draft        summarize    45.04 (45.00-45.05)  n 502
+llamacpp  draft        story        28.97 (28.96-28.97)  n 512

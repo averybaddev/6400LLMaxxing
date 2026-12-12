@@ -8,7 +8,10 @@
 //   P.V: lane = 2 of the 128 output dims, accumulating all R rows.
 // a0 = q [T][NH][128] f32 after RoPE, a1 = K cache, a2 = V cache (this layer), a5 = out [T][NH][128];
 // a7 = state ([1] = position of row 0); u0 = max ctx, u1 = NH, u2 = T.
+// NS > 1 (speculative verify, a few tokens): keys split NS ways (workgroup z) for parallelism; writes unnormalized partials
+// a3 = O [T][NS][NH][128], a4 = (max, sum) [T][NS][NH], combined by attn_merge, instead of a5.
 layout(constant_id = 0) const uint G = 4;
+layout(constant_id = 2) const uint NS = 1;
 layout(constant_id = 1) const bool H16 = true;  // packed fp16 for partial sums (32-dim score pieces, 64-key P.V pieces), fp32 across them
 layout(local_size_x = 64) in;
 const uint QB = 4, R = QB * G;  // queries per workgroup, rows
@@ -27,13 +30,14 @@ void main() {
   }
   barrier();
   uint nk = p0 + min(t0 + QB, T);  // keys this workgroup needs: 0 .. pos(last query)
+  uint split = gl_WorkGroupID.z, kc = (p0 + T + NS - 1) / NS, ks0 = NS > 1 ? split * kc : 0, ks1 = NS > 1 ? min(nk, ks0 + kc) : nk;
   float m[R], l[R]; vec2 o[R];
   for (uint r = 0; r < R; r++) { m[r] = -1e30; l[r] = 0.0; o[r] = vec2(0); }
-  for (uint c0 = 0; c0 < nk; c0 += 64) {
+  for (uint c0 = ks0; c0 < ks1; c0 += 64) {
     uint key = c0 + lane;
     float s[R];
     for (uint r = 0; r < R; r++) s[r] = 0.0;
-    uint krow = kvh * pc.u0 + min(key, nk - 1u), NKVH = NH / G;
+    uint krow = kvh * pc.u0 + min(key, ks1 - 1u), NKVH = NH / G;
     if (H16) for (uint sl = 0; sl < 4; sl++) {  // 32 dims at a time
       uvec4 kw[4];
       for (uint u = 0; u < 4; u++) kw[u] = kload(pc.a1, pc.u0, NKVH, krow, 4 * sl + u);
@@ -57,20 +61,20 @@ void main() {
     }
     for (uint r = 0; r < R; r++) {
       uint pos = p0 + t0 + r / G;  // causal: this row sees keys 0..pos
-      float sv = key <= pos ? s[r] : -1e30;
+      float sv = key <= pos && key < ks1 ? s[r] : -1e30;
       float mx = max(m[r], subgroupMax(sv));
-      float p = key <= pos ? exp(sv - mx) : 0.0, a = exp(m[r] - mx);
+      float p = key <= pos && key < ks1 ? exp(sv - mx) : 0.0, a = exp(m[r] - mx);
       l[r] = l[r] * a + subgroupAdd(p); m[r] = mx; o[r] *= a;
       ps[r][lane / 4][lane % 4] = p;
     }
     subgroupMemoryBarrierShared(); subgroupBarrier();
-    uint cnt = min(64u, nk - c0);
+    uint cnt = min(64u, ks1 - c0);
     if (H16) {
       f16vec2 oh[R];
       for (uint r = 0; r < R; r++) oh[r] = f16vec2(0.0);
       for (uint k4 = 0; k4 < cnt; k4 += 4) {
         f16vec2 v[4];
-        for (uint j = 0; j < 4; j++) v[j] = unpackFloat2x16(vload(pc.a2, pc.u0, NH / G, kvh * pc.u0 + min(c0 + k4 + j, nk - 1u), lane));
+        for (uint j = 0; j < 4; j++) v[j] = unpackFloat2x16(vload(pc.a2, pc.u0, NH / G, kvh * pc.u0 + min(c0 + k4 + j, ks1 - 1u), lane));
         for (uint r = 0; r < R; r++) {
           f16vec4 pp = f16vec4(ps[r][k4 / 4]);
           oh[r] = fma(f16vec2(pp.x), v[0], oh[r]); oh[r] = fma(f16vec2(pp.y), v[1], oh[r]);
@@ -80,10 +84,19 @@ void main() {
       for (uint r = 0; r < R; r++) o[r] += vec2(oh[r]);
     } else for (uint k4 = 0; k4 < cnt; k4 += 4) {
       vec2 v[4];
-      for (uint j = 0; j < 4; j++) v[j] = unpackHalf2x16(vload(pc.a2, pc.u0, NH / G, kvh * pc.u0 + min(c0 + k4 + j, nk - 1u), lane));
+      for (uint j = 0; j < 4; j++) v[j] = unpackHalf2x16(vload(pc.a2, pc.u0, NH / G, kvh * pc.u0 + min(c0 + k4 + j, ks1 - 1u), lane));
       for (uint r = 0; r < R; r++) { vec4 pp = ps[r][k4 / 4]; o[r] += pp.x * v[0] + pp.y * v[1] + pp.z * v[2] + pp.w * v[3]; }
     }
     subgroupMemoryBarrierShared(); subgroupBarrier();
+  }
+  if (NS > 1) {  // partials (an empty split leaves m = -1e30, l = 0: attn_merge skips it)
+    for (uint r = 0; r < R; r++) {
+      uint q = t0 + r / G, hb = (q * NS + split) * NH + kvh * G + r % G;
+      if (q >= T) continue;
+      F32(pc.a3).v[hb * 128 + 2 * lane] = o[r].x; F32(pc.a3).v[hb * 128 + 2 * lane + 1] = o[r].y;
+      if (lane == 0) { F32(pc.a4).v[hb * 2] = m[r]; F32(pc.a4).v[hb * 2 + 1] = l[r]; }
+    }
+    return;
   }
   F32 O = F32(pc.a5);
   for (uint r = 0; r < R; r++) {

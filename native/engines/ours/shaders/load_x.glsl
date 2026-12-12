@@ -4,25 +4,27 @@
 shared float red[16];
 // NC > 1 (Q8 only): NC input columns, column c at a4 + c * K floats, each stored at offset c * XW / XD / X16.
 const uint XW = K / KS / 4, XD = K / KS / 32, X16 = K / KS / 16;
+layout(constant_id = 11) const uint GMAX = 8;  // max columns per LDS group (engine: 16 where the LDS fits)
+const uint CPG = NC < GMAX ? NC : GMAX;  // columns per group in LDS: larger NC loops over groups (weights re-read)
 #ifdef Q8
-shared uvec4 xq4[NC * XW / 4];  // 16 int8 values per uvec4 (the kernels read 16 consecutive positions at once)
-shared float xd[NC * XD];     // scale per 32 values
-shared float xs16[NC * X16];  // scale * sum of the 16 int8 values: the exact sum the dot4 path sees
+shared uvec4 xq4[CPG * XW / 4];  // 16 int8 values per uvec4 (the kernels read 16 consecutive positions at once)
+shared float xd[CPG * XD];     // scale per 32 values
+shared float xs16[CPG * X16];  // scale * sum of the 16 int8 values: the exact sum the dot4 path sees
 #else
 shared vec4 xs[K / KS / 4];
 #endif
-void load_x(uint64_t xa, uint64_t ga, uint slice) {
+void load_x(uint64_t xa, uint64_t ga, uint slice, uint cg) {  // cg = first column of this group
   V4 X = V4(xa); uint tid = gl_LocalInvocationID.x; float ss = 0.0;
   const uint off = slice * (K / KS / 4);
 #ifdef Q8
   if (PRE) {  // already quantized (quant_rows): a4 = int8 [NC][K], a5 = scales [NC][K/32], a8 = scale * sum per 16 [NC][K/16]
     U32 Qi = U32(pc.a4); F32 Di = F32(pc.a5), Si = F32(pc.a8);
-    for (uint i = tid; i < NC * XW; i += WG) xq4[i >> 2][i & 3] = Qi.v[(i / XW) * (K / 4) + off + i % XW];
-    for (uint i = tid; i < NC * XD; i += WG) xd[i] = Di.v[(i / XD) * (K / 32) + off / 8 + i % XD];
-    for (uint i = tid; i < NC * X16; i += WG) xs16[i] = Si.v[(i / X16) * (K / 16) + off / 4 + i % X16];
+    for (uint i = tid; i < CPG * XW; i += WG) xq4[i >> 2][i & 3] = Qi.v[min(cg + i / XW, NC - 1u) * (K / 4) + off + i % XW];
+    for (uint i = tid; i < CPG * XD; i += WG) xd[i] = Di.v[min(cg + i / XD, NC - 1u) * (K / 32) + off / 8 + i % XD];
+    for (uint i = tid; i < CPG * X16; i += WG) xs16[i] = Si.v[min(cg + i / X16, NC - 1u) * (K / 16) + off / 4 + i % X16];
   } else
-  for (uint col = 0; col < NC; col++) {
-  const uint xo = col * (K / 4);
+  for (uint col = 0; col < CPG; col++) {
+  const uint xo = (cg + col) * (K / 4);
   float sc = 1.0;
   if (IN_NORM) {
     ss = 0.0;

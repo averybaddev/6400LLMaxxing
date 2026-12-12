@@ -55,36 +55,39 @@ float blk(WB b, uint p, uint col) {  // sum (q - 1) x
 
 void main() {
   const uint slice = gl_WorkGroupID.x % KS, rb = gl_WorkGroupID.x / KS;
-  load_x(pc.a4, pc.a5, slice);
   const uint NB = K / BS, CH = K / KS / BS, B0 = slice * CH;
   uint tid = gl_LocalInvocationID.x, lane = tid % TPR;
+  for (uint cg = 0; cg < NC; cg += CPG) {  // column groups share the LDS
+  if (cg > 0) barrier();
+  load_x(pc.a4, pc.a5, slice, cg);
   for (uint rbi = 0; rbi < RB; rbi++) {
     uint row0 = ((rb * RB + rbi) * (WG / TPR) + tid / TPR) * NR;
     U4 Q = U4(pc.a0), Q2 = U4(pc.a2); F16 Dd = F16(pc.a1), D2 = F16(pc.a3);
-    float acc[NR * NC], acc2[NR * NC];
-    for (uint r = 0; r < NR * NC; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
+    float acc[NR * CPG], acc2[NR * CPG];
+    for (uint r = 0; r < NR * CPG; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
     for (uint c = lane; c < CH; c += TPR) {
       for (uint r = 0; r < NR; r++) {
         uint b = min(row0 + r, pc.u0 - 1u) * NB + B0 + c;
         WB w = decb(Q.v[b]), w2; float dv = float(Dd.v[b]), dv2;
         if (DUAL) { w2 = decb(Q2.v[b]); dv2 = float(D2.v[b]); }
-        for (uint col = 0; col < NC; col++) {
-          acc[r * NC + col] += dv * blk(w, c * BS, col);
-          if (DUAL) acc2[r * NC + col] += dv2 * blk(w2, c * BS, col);
+        for (uint col = 0; col < CPG; col++) {
+          acc[r * CPG + col] += dv * blk(w, c * BS, col);
+          if (DUAL) acc2[r * CPG + col] += dv2 * blk(w2, c * BS, col);
         }
       }
     }
     F32 O = F32(pc.a6);
     for (uint r = 0; r < NR; r++) {
-      for (uint col = 0; col < NC; col++) {  // column col: output row col * rows; partials [KS][NC][rows]
-        float v = subgroupClusteredAdd(acc[r * NC + col], TPR);
-        if (DUAL) v = v / (1.0 + exp(-v)) * subgroupClusteredAdd(acc2[r * NC + col], TPR);
-        uint row = row0 + r, o = col * pc.u0 + row;
-        if (lane == 0 && row < pc.u0) {
+      for (uint col = 0; col < CPG; col++) {  // column col: output row col * rows; partials [KS][NC][rows]
+        float v = subgroupClusteredAdd(acc[r * CPG + col], TPR);
+        if (DUAL) v = v / (1.0 + exp(-v)) * subgroupClusteredAdd(acc2[r * CPG + col], TPR);
+        uint row = row0 + r, o = (cg + col) * pc.u0 + row;
+        if (lane == 0 && row < pc.u0 && cg + col < NC) {
           if (KS > 1) O.v[slice * NC * pc.u0 + o] = v;
           else O.v[o] = OUT_ADD ? O.v[o] + v : v;
         }
       }
     }
+  }
   }
 }

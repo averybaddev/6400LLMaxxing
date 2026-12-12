@@ -582,20 +582,25 @@ struct Engine {
 
   // ---- Speculative decoding (Step 4): verify up to VMAX tokens in one pass ----
   // Batched matvec: NC input columns (tokens) per weight read. Input [NC][K], output [NC][rows] (see matvec shaders).
-  static constexpr uint32_t VMAX = 8;
+  static constexpr uint32_t VMAX = 16;
   // Input: the last quant(..., s16 = true) (PQ8 / PD8 / PS16), so norms and SiLU are already applied.
   void mvb(const Mat& m, int mode, uint64_t out, uint32_t nc, const Mat* m2 = nullptr) {
-    std::string k = key(m.type, m.K, mode), kb = k + "_n" + std::to_string(nc);
+    std::string k = key(m.type, m.K, mode), kb = k + "_n" + std::to_string(nc);  // (pipeline key; gmax is fixed per kind and nc)
     Cfg c = cfg[k];
+    std::string k8 = k + "_n8";
     if (vcfg.count(kb)) c = vcfg[kb];
+    else if (nc > 8 && vcfg.count(k8)) c = vcfg[k8];  // > 8 tokens run as groups of 8 in the kernel
     else if (nc > 2) { c.tpr = 8; c.nr = 1; }  // untuned default: 8 lanes per row share each input read (LDS broadcast)
     // LDS holds the int8 input of all columns (K / KS * 11/8 bytes each): split K further for add-out kinds to keep it small
-    while (nc * m.K / c.ks * 11 / 8 > 32768 && mode == 1 && m.K % (256 * c.ks * 2) == 0 && c.ks * 2 * nc <= 64) c.ks *= 2;
+    // LDS: up to 16 input columns in one group if they fit in 60 KB (one weight pass), else groups of 8 (two passes)
+    uint32_t gmax = nc > 8 && 16 * m.K / c.ks * 11 / 8 <= 61440 ? 16 : 8;
+    if (getenv("OURS_GMAX")) gmax = atoi(getenv("OURS_GMAX"));
+    while (std::min(nc, gmax) * m.K / c.ks * 11 / 8 > (gmax > 8 ? 61440u : 32768u) && mode == 1 && m.K % (256 * c.ks * 2) == 0 && c.ks * 2 * nc <= 64) c.ks *= 2;
     if (getenv("OURS_VNR")) c.nr = atoi(getenv("OURS_VNR"));
     if (getenv("OURS_VTPR")) c.tpr = atoi(getenv("OURS_VTPR"));
     if (!P.count(kb)) {
       std::string ty = k.substr(0, 3);
-      P[kb] = pipe("matvec_" + ty + "_t" + std::to_string(c.tpr) + (ty[2] == 'k' ? "_q8" : ""), {c.wg, m.K, 0, c.nr, false, mode == 2, mode == 1, c.ks, c.rb, nc, true});
+      P[kb] = pipe("matvec_" + ty + "_t" + std::to_string(c.tpr) + (ty[2] == 'k' ? "_q8" : ""), {c.wg, m.K, 0, c.nr, false, mode == 2, mode == 1, c.ks, c.rb, nc, true, gmax});
     }
     bool q6 = m.type == GGML_Q6_K; PC pc{};
     pc.a[0] = m.a0; pc.a[1] = m.a1; pc.a[2] = q6 ? m.a2 : (m2 ? m2->a0 : 0); pc.a[3] = m2 ? m2->a1 : 0;
@@ -636,7 +641,15 @@ struct Engine {
       r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
       dispatch("qk_rope", NH + 2 * NKV, r, T); barrier();
       PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV;
-      dispatch("attn_split", NKV * SPLITS, a, T); barrier();  // flash-decoding, one workgroup row per token: the prefill kernel leaves most CUs idle
+      // flash-decoding over all T rows at once (each K/V row read serves every token); OURS_VATT=0: one workgroup row per token
+      if (T <= 2 || (getenv("OURS_VATT") && !atoi(getenv("OURS_VATT")))) dispatch("attn_split", NKV * SPLITS, a, T);  // 2 rows: per-row split is cheaper
+      else {  // the prefill kernel (one key per lane, 4 tokens x G heads per wave) with the keys split SPLITS ways
+        if (!P.count("attn_vsplit")) P["attn_vsplit"] = pipe("attn_prefill", {NH / NKV, getenv("OURS_ATT32") ? 0u : 1u, SPLITS, 0, 0, 0, 0, 0, 0, kv8});
+        a.u2 = T; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, P["attn_vsplit"]); cur += (cur.empty() ? "" : "+") + std::string("attn_vsplit");
+        a.a[7] = state_a; vkCmdPushConstants(cb, playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof a, &a); vkCmdDispatch(cb, NKV, (T + 3) / 4, SPLITS);
+        a.u2 = NKV;
+      }
+      barrier();
       dispatch("attn_merge", NH, a, T); barrier();
       quant(NH * HD, 0, PATT, 0, T, true); barrier();
       mvb(y.o, 1, PX, T); barrier();
@@ -728,7 +741,7 @@ struct Generator {
   struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; };
 
   Generator(Engine& en, uint32_t sp, const char* draft_model) : e(en), spec(sp) {
-    kmax = std::min<uint32_t>(getenv("OURS_DRAFT") ? atoi(getenv("OURS_DRAFT")) : 7, Engine::VMAX - 1);
+    kmax = std::min<uint32_t>(getenv("OURS_DRAFT") ? atoi(getenv("OURS_DRAFT")) : 7, Engine::VMAX - 1);  // > 8 tokens cost two weight passes on this card
     nmin = getenv("OURS_NGRAM_MIN") ? atoi(getenv("OURS_NGRAM_MIN")) : 2;
     if (spec >= 2) {
       if (!draft_model) die("spec 2/3 need a draft model (OURS_DRAFT_MODEL)");
@@ -750,7 +763,8 @@ struct Generator {
   // Adaptive draft length: alpha[src] = running chance that a draft token is accepted given the ones before it were
   // (src 2..4: n-gram match length, 1: draft model); cost[T] = running wall time of a verify pass over T tokens,
   // dcost = per draft-model token. Pick the length with the best expected tokens per second (0 = plain decode step).
-  uint32_t pick(int src, uint32_t avail, double per) {
+  uint32_t pick(int src, uint32_t avail, double per, double* rate = nullptr) {
+    if (rate) *rate = cost[1] ? 1.0 / cost[1] : 0;
     if (!cost[1]) return std::min(avail, 1u);
     uint32_t best = 0; double bestr = 1.0 / cost[1], ex = 0, a = 1;
     for (uint32_t k = 1; k <= avail; k++) {
@@ -758,6 +772,7 @@ struct Generator {
       double c = (cost[k + 1] ? cost[k + 1] : cost[1] * (1 + 0.15 * k)) + per * k;
       if ((1 + ex) / c > bestr) { bestr = (1 + ex) / c; best = k; }
     }
+    if (rate) *rate = bestr;
     return best;
   }
   static void ema(double& v, double x, double w) { v = v ? v + w * (x - v) : x; }
@@ -798,11 +813,13 @@ struct Generator {
       h.push_back(tok); st.made++; kvn = pos;  // h[pos] = tok
       if (!emit(tok) || st.made >= n) break;
       uint32_t avail = std::min(kmax, n - st.made); int src = 0;
-      if (spec == 1 || spec == 3) { src = lookup(d, avail); if (src) { uint32_t k = pick(src, d.size(), 0); if (!k) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } d.resize(k); } }
-      if (!src && dm) {
-        uint32_t k = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02));
-        if (k) { draft(d, pos, k); src = 1; } else alpha[1] += (0.7 - alpha[1]) * 0.03;
-      }
+      // each source's best draft length and expected tokens/s; the better one runs (or a plain step if neither pays)
+      double rn = 0, rd = 0; uint32_t kn = 0, kd = 0;
+      if (spec == 1 || spec == 3) { src = lookup(d, avail); if (src) { kn = pick(src, d.size(), 0, &rn); if (!kn) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } } }
+      if (dm) { kd = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02), &rd); if (!kd) alpha[1] += (0.7 - alpha[1]) * 0.03; }
+      if (src && (!kd || rn >= rd)) d.resize(kn);
+      else if (kd) { draft(d, pos, kd); src = 1; }
+      else src = 0;
       if (!src) d.clear();
       st.steps++;
       double ts = now();
