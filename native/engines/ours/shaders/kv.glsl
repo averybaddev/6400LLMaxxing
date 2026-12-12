@@ -15,6 +15,18 @@ uint vload(uint64_t base, uint ctx, uint nkvh, uint row, uint d2) {  // dims 2 d
   if (!KV8) return U32(base).v[row * 64 + d2];
   return pk8(U32(base).v[row * 32 + d2 / 2], d2 & 1u, kvscale(base, ctx, nkvh, row, d2 / 16));
 }
+// Float loaders for the decode kernel: dims 8i .. 8i+7 as two vec4 (scale NOT applied: returned in sc, so the caller can
+// scale the 8-dim score piece once); V dims 2 d2, 2 d2 + 1 with the scale applied.
+vec4 i8x4(uint w) { return vec4(ivec4(bitfieldExtract(int(w), 0, 8), bitfieldExtract(int(w), 8, 8), bitfieldExtract(int(w), 16, 8), bitfieldExtract(int(w), 24, 8))); }
+void kloadf(uint64_t base, uint ctx, uint nkvh, uint row, uint i, out vec4 k0, out vec4 k1, out float sc) {
+  if (!KV8) { uvec4 u = U4(base).v[row * 16 + i]; k0 = vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y)); k1 = vec4(unpackHalf2x16(u.z), unpackHalf2x16(u.w)); sc = 1.0; return; }
+  uvec2 w = U2(base).v[row * 16 + i]; k0 = i8x4(w.x); k1 = i8x4(w.y); sc = kvscale(base, ctx, nkvh, row, i / 4);
+}
+vec2 vloadf(uint64_t base, uint ctx, uint nkvh, uint row, uint d2) {
+  if (!KV8) return unpackHalf2x16(U32(base).v[row * 64 + d2]);
+  uint w = U32(base).v[row * 32 + d2 / 2] >> (16 * (d2 & 1u));
+  return vec2(bitfieldExtract(int(w), 0, 8), bitfieldExtract(int(w), 8, 8)) * kvscale(base, ctx, nkvh, row, d2 / 16);
+}
 // Writer: 32 consecutive lanes hold the 32 dims of one scale group (lane d = dim). All lanes of the subgroup must call it.
 void kvstore(uint64_t base, uint ctx, uint nkvh, uint row, uint d, float y) {
   if (!KV8) { F16(base).v[row * 128 + d] = float16_t(y); return; }

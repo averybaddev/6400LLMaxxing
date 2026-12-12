@@ -330,7 +330,7 @@ struct Engine {
       if (c.ks > 1 && (mode != 1 || K % (256 * c.ks))) die(("K split only for add-out kinds with whole blocks: " + k).c_str());
     }
     P["embed"] = pipe("embed", {D, embd.type == GGML_Q6_K ? 1u : embd.type == GGML_Q1_0 ? 2u : embd.type == GGML_Q2_0 ? 3u : embd.type == GGML_Q3_K ? 4u : 0u}); P["qk_rope"] = pipe("qk_rope", {0, 0, 0, 0, 0, 0, 0, 0, 0, kv8}); P["add_partials"] = pipe("add_partials", {});
-    P["attn_split"] = pipe("attn_split", {SPLITS, maxctx / SPLITS, NH / NKV, 0, 0, 0, 0, 0, 0, kv8}); P["attn_merge"] = pipe("attn_merge", {SPLITS}); P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
+    { uint32_t mc = getenv("OURS_MINCH") ? atoi(getenv("OURS_MINCH")) : 96; P["attn_split"] = pipe("attn_split", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 0, 0, 0, 0, 0, kv8}); } P["attn_merge"] = pipe("attn_merge", {SPLITS}); P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
   }
   static const char* ty(uint32_t type) { return type == GGML_Q6_K ? "q6k" : type == GGML_Q3_K ? "q3k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k"; }
   static std::string key(uint32_t type, uint32_t K, int mode) {
@@ -1048,7 +1048,8 @@ int main(int argc, char** argv) {
     printf("{\"passes\": %u, \"bad_passes\": %u, \"bytes_per_pass\": %zu}\n", passes, bad, e.used);
   } else if (cmd == "profile") {  // ours profile <model> <n_prompt>: per-stage GPU time of one token, summed by kind
     uint32_t np = atoi(argv[3]);
-    for (uint32_t i = 0; i < np; i++) e.feed(1000 + i, i);
+    std::vector<int32_t> pt(np); for (uint32_t i = 0; i < np; i++) pt[i] = 1000 + i;
+    if (np > 1) { e.prefill(pt.data(), np - 1, 0, false); } e.feed(pt[np - 1], np - 1);
     std::map<std::string, double> sum; double tot = 0; const int reps = 8;
     VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(phys, &pr);
     for (int r = 0; r < reps; r++) {

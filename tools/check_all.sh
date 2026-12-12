@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 O=build/native/engines/ours/ours; R=~/models/ref
 check() {  # model ref [env...]
   local m=$1 r=$2; shift 2
-  for mode in "" "OURS_PREFILL=72" "OURS_VERIFY=4" "OURS_VERIFY=8" "OURS_KV8=1 OURS_VERIFY=4"; do
+  for mode in "" "OURS_KV8=1" "OURS_PREFILL=72" "OURS_VERIFY=2" "OURS_VERIFY=4" "OURS_VERIFY=8" "OURS_KV8=1 OURS_VERIFY=4"; do
     printf "%-38s %-26s " "$(basename $m .gguf)" "${mode:-decode}"
     env "$@" $mode $O check $m $r 2>/dev/null | tail -1
   done

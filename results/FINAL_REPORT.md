@@ -21,7 +21,7 @@ processing), `STEP4_PROGRESS.md` (speculative decoding, 3-bit weights, int8 KV, 
 | | llama.cpp | **ours** | gain |
 |---|---|---|---|
 | Generation tg128 / tg512, tok/s | 43.01 / 42.47 | **46.90 / 46.36** | +9.0% / +9.2% |
-| Generation, 4000 tokens in context | 34.28 (q8_0 KV 34.88) | **37.62** (int8 KV 38.15) | +9.7% |
+| Generation, 4000 tokens in context | 34.28 (q8_0 KV 34.88) | **38.06** (int8 KV **40.22**) | +11.0% (int8 vs q8_0: +15.3%) |
 | Prompt pp512 / pp2048 / pp8192, tok/s | 549.9 / 478.2 / 315.3 | **635.4 / 565.3 / 379.6** | +15.5 / +18.2 / +20.4% |
 | Energy, generation / prompt (pp512), J/token | 0.90-0.93 / 0.074 | **0.86-0.90 / 0.063** | -4% / -15% |
 | 10 minutes non-stop generation | 40.85 tok/s, no throttling | **43.94 tok/s**, no throttling | +7.6% |
@@ -91,7 +91,11 @@ paths (`tools/check_all.sh`: decode, prefill, verify 4/8, int8 KV; top-1 97-100%
 - A -50 mV undervolt left by an earlier session made results nondeterministic (rare NaN chunks); everything here is at 0 mV.
 
 ## 5. Open items / next steps
-- Long-context decode: attention is compute-bound (int8 KV saves bandwidth but only 1.4% time at 4000 tokens).
+- Long-context decode (done after the report, extra 1): the decode attention kernel now reads V with 16-byte loads and sums rows
+  with a 16-lane clustered add, and short contexts use fewer, longer splits (at least 96 positions each). Attention at 4000
+  tokens: f16 KV 5.38 -> 5.04 ms per token (now at the memory-bandwidth limit, ~117 GB/s), int8 KV 5.05 -> 3.71 ms. Short
+  contexts got cheaper too (attention + merge at 128 tokens: 0.54 -> 0.47 ms). tg128 46.77 -> 46.96; all 9 models pass
+  `tools/check_all.sh` (now also int8-KV decode and 2-token verify).
 - Qwen3.5 hybrid (linear attention) models such as Bonsai-27B are not supported yet.
 - ROCm/HIP comparison (planned for after Vulkan): not done.
 - Sampling with speculation (rejection sampling); today temperature > 0 decodes without drafts.
