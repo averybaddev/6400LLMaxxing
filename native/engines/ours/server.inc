@@ -1,6 +1,7 @@
 // OpenAI-compatible HTTP server on our engine (Step 5). Built into ours-server only (OURS_SERVER), included by ours.cpp.
 // Tokenizer and chat template come from libllama (vocabulary only, no weights); HTTP is cpp-httplib, JSON nlohmann.
 //   ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--spec 0-3] [--draft D.gguf] [--alias name]
+//   (--spec default: 1 n-gram, or 3 n-gram + draft model when --draft is given)
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions (stream or not).
 // temperature 0 (default): greedy with speculative decoding; > 0: sampled (temperature, top_k, top_p, seed), no drafts.
 // One generation at a time; consecutive requests reuse the KV cache for their common prefix.
@@ -62,12 +63,13 @@ static size_t utf8_whole(const std::string& s) {
 }
 
 static int serve(Engine& e, int argc, char** argv) {
-  std::string host = "127.0.0.1", alias = e.name, draft; int port = 8090; uint32_t spec = 1;
+  std::string host = "127.0.0.1", alias = e.name, draft; int port = 8090; int spec = -1;
   for (int i = 3; i + 1 < argc; i += 2) {
     std::string k = argv[i], v = argv[i + 1];
     if (k == "--host") host = v; else if (k == "--port") port = atoi(v.c_str()); else if (k == "--spec") spec = atoi(v.c_str());
     else if (k == "--draft") draft = v; else if (k == "--alias") alias = v; else die(("unknown option " + k).c_str());
   }
+  if (spec < 0) spec = draft.empty() ? 1 : 3;  // default: n-gram drafts, plus the draft model when one is given
   if (spec >= 2 && draft.empty()) die("--spec 2/3 need --draft");
   Vocab vocab(argv[2]);
   Generator G(e, spec, draft.empty() ? nullptr : draft.c_str());
@@ -172,7 +174,7 @@ static int serve(Engine& e, int argc, char** argv) {
   srv.Post("/v1/chat/completions", [&](const httplib::Request& q, httplib::Response& r) { handle(q, r, true); });
   srv.Post("/v1/completions", [&](const httplib::Request& q, httplib::Response& r) { handle(q, r, false); });
   srv.set_payload_max_length(8 << 20);
-  fprintf(stderr, "listening on http://%s:%d (model %s, spec %u, ctx %u)\n", host.c_str(), port, alias.c_str(), spec, e.maxctx);
+  fprintf(stderr, "listening on http://%s:%d (model %s, spec %d, ctx %u)\n", host.c_str(), port, alias.c_str(), spec, e.maxctx);
   if (!srv.listen(host, port)) die("cannot listen");
   return 0;
 }

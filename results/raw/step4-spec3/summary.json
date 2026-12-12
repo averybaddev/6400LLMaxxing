@@ -1,0 +1,122 @@
+[
+ {
+  "engine": "ours",
+  "config": "plain",
+  "prompt": "code_edit",
+  "tok_s_median": 42.65,
+  "min": 42.6,
+  "max": 42.72,
+  "n_gen_median": 512,
+  "accepted_median": 0
+ },
+ {
+  "engine": "ours",
+  "config": "plain",
+  "prompt": "summarize",
+  "tok_s_median": 44.61,
+  "min": 44.56,
+  "max": 44.65,
+  "n_gen_median": 510,
+  "accepted_median": 0
+ },
+ {
+  "engine": "ours",
+  "config": "plain",
+  "prompt": "story",
+  "tok_s_median": 45.23,
+  "min": 45.19,
+  "max": 45.27,
+  "n_gen_median": 512,
+  "accepted_median": 0
+ },
+ {
+  "engine": "ours",
+  "config": "ngram",
+  "prompt": "code_edit",
+  "tok_s_median": 203.35,
+  "min": 200.65,
+  "max": 203.63,
+  "n_gen_median": 512,
+  "accepted_median": 439
+ },
+ {
+  "engine": "ours",
+  "config": "ngram",
+  "prompt": "summarize",
+  "tok_s_median": 82.61,
+  "min": 82.59,
+  "max": 83.34,
+  "n_gen_median": 502,
+  "accepted_median": 259
+ },
+ {
+  "engine": "ours",
+  "config": "ngram",
+  "prompt": "story",
+  "tok_s_median": 45.54,
+  "min": 45.16,
+  "max": 45.59,
+  "n_gen_median": 512,
+  "accepted_median": 7
+ },
+ {
+  "engine": "ours",
+  "config": "draft",
+  "prompt": "code_edit",
+  "tok_s_median": 97.94,
+  "min": 96.49,
+  "max": 99.04,
+  "n_gen_median": 512,
+  "accepted_median": 440
+ },
+ {
+  "engine": "ours",
+  "config": "draft",
+  "prompt": "summarize",
+  "tok_s_median": 74.12,
+  "min": 73.49,
+  "max": 74.84,
+  "n_gen_median": 502,
+  "accepted_median": 351
+ },
+ {
+  "engine": "ours",
+  "config": "draft",
+  "prompt": "story",
+  "tok_s_median": 52.59,
+  "min": 51.92,
+  "max": 53.45,
+  "n_gen_median": 512,
+  "accepted_median": 179
+ },
+ {
+  "engine": "ours",
+  "config": "ngram+draft",
+  "prompt": "code_edit",
+  "tok_s_median": 200.56,
+  "min": 199.23,
+  "max": 204.55,
+  "n_gen_median": 512,
+  "accepted_median": 441
+ },
+ {
+  "engine": "ours",
+  "config": "ngram+draft",
+  "prompt": "summarize",
+  "tok_s_median": 86.77,
+  "min": 83.13,
+  "max": 87.64,
+  "n_gen_median": 502,
+  "accepted_median": 335
+ },
+ {
+  "engine": "ours",
+  "config": "ngram+draft",
+  "prompt": "story",
+  "tok_s_median": 52.96,
+  "min": 52.13,
+  "max": 53.76,
+  "n_gen_median": 512,
+  "accepted_median": 180
+ }
+]

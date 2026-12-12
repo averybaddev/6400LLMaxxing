@@ -1,0 +1,20 @@
+#!/bin/bash
+# Regression check on every test model: logits vs llama.cpp (72-ish positions) through decode, prefill and verify passes.
+cd "$(dirname "$0")/.."
+O=build/native/engines/ours/ours; R=~/models/ref
+check() {  # model ref [env...]
+  local m=$1 r=$2; shift 2
+  for mode in "" "OURS_PREFILL=72" "OURS_VERIFY=4" "OURS_VERIFY=8" "OURS_KV8=1 OURS_VERIFY=4"; do
+    printf "%-38s %-26s " "$(basename $m .gguf)" "${mode:-decode}"
+    env "$@" $mode $O check $m $r 2>/dev/null | tail -1
+  done
+}
+check ~/models/Qwen3-4B-Instruct-2507/Qwen3-4B-Instruct-2507-Q4_K_M.gguf $R/ref_logits_q4km.bin
+check /mnt/ssd1tb/models/Qwen3Guard-Gen-4B/Qwen3Guard-Gen-4B.Q4_K_M.gguf $R/ref_Qwen3Guard-Gen-4B.Q4_K_M.bin
+check /mnt/ssd1tb/models/Llama-3.2-3B-Instruct/Llama-3.2-3B-Instruct-Q4_K_M.gguf $R/ref_Llama-3.2-3B-Instruct-Q4_K_M.bin
+check /mnt/ssd1tb/models/Shieldstral-1.0-3B/Shieldstral-1.0-3B-Q4_K_M.gguf $R/ref_Shieldstral-1.0-3B-Q4_K_M.bin
+check /mnt/ssd1tb/models/Bonsai-8B-GGUF/Bonsai-8B-Q1_0.gguf $R/ref_Bonsai-8B-Q1_0.bin
+check /mnt/ssd1tb/models/Ternary-Bonsai-8B-Q2_0-upstream/Ternary-Bonsai-8B-Q2_0_g64.gguf $R/ref_Ternary-Bonsai-8B-Q2_0_g64.bin
+check /mnt/ssd1tb/models/test-quants/Ministral-3-14B-Q1_0-speedtest.gguf $R/ref_Ministral-3-14B-Q1_0-speedtest.bin OURS_CTX=2048
+check /mnt/ssd1tb/models/Qwen3-8B-unsloth/Qwen3-8B-Q3_K_S.gguf $R/ref_Qwen3-8B-Q3_K_S.bin OURS_CTX=2048
+check /mnt/ssd1tb/models/Qwen3-0.6B-unsloth/Qwen3-0.6B-Q6_K.gguf $R/ref_Qwen3-0.6B-Q6_K.bin

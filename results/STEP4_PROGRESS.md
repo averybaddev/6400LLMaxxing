@@ -40,14 +40,22 @@ in every workgroup).
 | llama.cpp `ngram-mod` (fresh server per run) | 144.0 (455) | 42.3 (72) | 41.8 (0) |
 | llama.cpp draft model (`draft-simple`, Qwen3-0.6B Q6_K, n-max 3) | 54.5 (382) | 45.0 (334) | 29.0 (237) |
 | llama.cpp draft model, n-max 8 | 42.6 (450) | 24.5 (389) | 12.3 (276) |
-| ours plain | 42.6 | 44.5 | 45.2 |
-| ours n-gram | 179.9 [179.3-182.3] (439) | 81.2 (258) | 45.6 (10) |
-| ours draft model | 90.7 (435) | 72.7 (348) | 53.1 (184) |
-| ours n-gram, else draft model | 176.2 (440) | **84.2** [83.1-85.6] (333) | **53.1** [52.9-53.9] (182) |
+| ours plain | 42.65 | 44.61 | 45.23 |
+| ours n-gram | **203.35** [200.65-203.63] (439) | 82.61 (259) | 45.54 (7) |
+| ours draft model | 97.94 (440) | 74.12 (351) | 52.59 (179) |
+| ours n-gram + draft model (each step takes the source with the better expected rate) | 200.56 [199.23-204.55] (441) | **86.77** [83.13-87.64] (335) | **52.96** [52.13-53.76] (180) |
 
-Best per engine: code edit llama.cpp 193.8 vs ours 179.9 (**-7%**: its drafts run up to 16 tokens, ours up to 7, so it
-needs half the verify passes); summarize 51.6 vs **84.2 (+63%)**; story 41.8 (plain; every llama.cpp speculative type is
-equal or slower) vs **53.1 (+27%)**. Our plain decoding is 6-8% faster than llama.cpp's at these context lengths.
+Best per engine: code edit llama.cpp 193.8 vs **ours 203.4 (+5%)**; summarize 51.6 vs **86.8 (+68%)**; story 41.8
+(plain: every llama.cpp speculative type is equal or slower) vs **53.0 (+27%)**. Plain decoding: ours 42.7-45.2 vs
+39.3-41.8 (+8%). n-gram + draft model is within 2% of the best mode on every prompt, so it is the server default
+when a draft model is given. (`results/raw/step4-spec3`: ours; `step4-spec2`: llama.cpp n-gram types and draft model
+with a fresh server per run; `step4-spec`: llama.cpp plain / draft-n8.)
+
+How the code-edit gap closed (180 -> 203): 55 of 70 verify passes accepted all 7 drafted tokens, so the pass cost at
+1100-1600 tokens of context mattered. Attention there gave each token its own workgroup row (9.7 ms of a 40.5 ms pass);
+running the prefill attention kernel (one key per lane, 4 tokens x 4 heads per wave) with the keys split 16 ways cut it to
+4.4 ms. Longer drafts do not pay on this card: a 16-token pass costs 70 ms (ALU-bound at ~21 instructions per 32-weight
+chunk per token), vs 33 ms for 8.
 
 Fairness notes: same token ids (`tools/prompts/*.tok`), greedy, 512 tokens, stop at end-of-turn, cooldown before each run.
 llama.cpp's `ngram-mod` keeps an n-gram memory across requests: with the same prompt repeated it replays the previous

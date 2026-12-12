@@ -1,0 +1,72 @@
+{"engine": "ours", "config": "plain", "prompt": "code_edit", "rep": 0, "tok_s": 42.72, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "code_edit", "rep": 1, "tok_s": 42.66, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "code_edit", "rep": 2, "tok_s": 42.6, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "code_edit", "rep": 3, "tok_s": 42.65, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "code_edit", "rep": 4, "tok_s": 42.62, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "summarize", "rep": 0, "tok_s": 44.62, "n_gen": 510, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "summarize", "rep": 1, "tok_s": 44.59, "n_gen": 510, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "summarize", "rep": 2, "tok_s": 44.56, "n_gen": 510, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "summarize", "rep": 3, "tok_s": 44.61, "n_gen": 510, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "summarize", "rep": 4, "tok_s": 44.65, "n_gen": 510, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "story", "rep": 0, "tok_s": 45.25, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "story", "rep": 1, "tok_s": 45.19, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "story", "rep": 2, "tok_s": 45.27, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "story", "rep": 3, "tok_s": 45.23, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "story", "rep": 4, "tok_s": 45.22, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "ngram", "prompt": "code_edit", "rep": 0, "tok_s": 203.36, "n_gen": 512, "accepted": 439}
+{"engine": "ours", "config": "ngram", "prompt": "code_edit", "rep": 1, "tok_s": 203.63, "n_gen": 512, "accepted": 439}
+{"engine": "ours", "config": "ngram", "prompt": "code_edit", "rep": 2, "tok_s": 203.35, "n_gen": 512, "accepted": 439}
+{"engine": "ours", "config": "ngram", "prompt": "code_edit", "rep": 3, "tok_s": 203.27, "n_gen": 512, "accepted": 439}
+{"engine": "ours", "config": "ngram", "prompt": "code_edit", "rep": 4, "tok_s": 200.65, "n_gen": 512, "accepted": 438}
+{"engine": "ours", "config": "ngram", "prompt": "summarize", "rep": 0, "tok_s": 82.61, "n_gen": 502, "accepted": 259}
+{"engine": "ours", "config": "ngram", "prompt": "summarize", "rep": 1, "tok_s": 83.11, "n_gen": 502, "accepted": 260}
+{"engine": "ours", "config": "ngram", "prompt": "summarize", "rep": 2, "tok_s": 82.6, "n_gen": 502, "accepted": 259}
+{"engine": "ours", "config": "ngram", "prompt": "summarize", "rep": 3, "tok_s": 83.34, "n_gen": 512, "accepted": 266}
+{"engine": "ours", "config": "ngram", "prompt": "summarize", "rep": 4, "tok_s": 82.59, "n_gen": 502, "accepted": 259}
+{"engine": "ours", "config": "ngram", "prompt": "story", "rep": 0, "tok_s": 45.16, "n_gen": 512, "accepted": 3}
+{"engine": "ours", "config": "ngram", "prompt": "story", "rep": 1, "tok_s": 45.54, "n_gen": 512, "accepted": 7}
+{"engine": "ours", "config": "ngram", "prompt": "story", "rep": 2, "tok_s": 45.54, "n_gen": 512, "accepted": 8}
+{"engine": "ours", "config": "ngram", "prompt": "story", "rep": 3, "tok_s": 45.44, "n_gen": 512, "accepted": 6}
+{"engine": "ours", "config": "ngram", "prompt": "story", "rep": 4, "tok_s": 45.59, "n_gen": 512, "accepted": 9}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 0, "tok_s": 97.99, "n_gen": 512, "accepted": 440}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 1, "tok_s": 99.04, "n_gen": 512, "accepted": 440}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 2, "tok_s": 96.49, "n_gen": 512, "accepted": 437}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 3, "tok_s": 97.94, "n_gen": 512, "accepted": 440}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 4, "tok_s": 97.36, "n_gen": 512, "accepted": 438}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 0, "tok_s": 73.49, "n_gen": 502, "accepted": 347}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 1, "tok_s": 74.02, "n_gen": 511, "accepted": 353}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 2, "tok_s": 74.84, "n_gen": 502, "accepted": 352}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 3, "tok_s": 74.12, "n_gen": 502, "accepted": 351}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 4, "tok_s": 74.55, "n_gen": 501, "accepted": 348}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 0, "tok_s": 52.59, "n_gen": 512, "accepted": 179}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 1, "tok_s": 53.22, "n_gen": 512, "accepted": 185}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 2, "tok_s": 51.92, "n_gen": 512, "accepted": 168}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 3, "tok_s": 52.3, "n_gen": 512, "accepted": 174}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 4, "tok_s": 53.45, "n_gen": 512, "accepted": 188}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 0, "tok_s": 204.46, "n_gen": 512, "accepted": 442}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 1, "tok_s": 200.56, "n_gen": 512, "accepted": 441}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 2, "tok_s": 200.4, "n_gen": 512, "accepted": 441}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 3, "tok_s": 204.55, "n_gen": 512, "accepted": 442}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 4, "tok_s": 199.23, "n_gen": 512, "accepted": 441}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 0, "tok_s": 83.13, "n_gen": 502, "accepted": 309}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 1, "tok_s": 86.78, "n_gen": 502, "accepted": 334}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 2, "tok_s": 85.73, "n_gen": 510, "accepted": 335}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 3, "tok_s": 87.64, "n_gen": 502, "accepted": 335}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 4, "tok_s": 86.77, "n_gen": 511, "accepted": 337}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 0, "tok_s": 53.76, "n_gen": 512, "accepted": 187}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 1, "tok_s": 52.13, "n_gen": 512, "accepted": 167}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 2, "tok_s": 52.96, "n_gen": 512, "accepted": 180}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 3, "tok_s": 52.71, "n_gen": 512, "accepted": 180}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 4, "tok_s": 53.22, "n_gen": 512, "accepted": 185}
+ours      plain        code_edit    42.65 (42.60-42.72)  n 512
+ours      plain        summarize    44.61 (44.56-44.65)  n 510
+ours      plain        story        45.23 (45.19-45.27)  n 512
+ours      ngram        code_edit   203.35 (200.65-203.63)  n 512
+ours      ngram        summarize    82.61 (82.59-83.34)  n 502
+ours      ngram        story        45.54 (45.16-45.59)  n 512
+ours      draft        code_edit    97.94 (96.49-99.04)  n 512
+ours      draft        summarize    74.12 (73.49-74.84)  n 502
+ours      draft        story        52.59 (51.92-53.45)  n 512
+ours      ngram+draft  code_edit   200.56 (199.23-204.55)  n 512
+ours      ngram+draft  summarize    86.77 (83.13-87.64)  n 502
+ours      ngram+draft  story        52.96 (52.13-53.76)  n 512

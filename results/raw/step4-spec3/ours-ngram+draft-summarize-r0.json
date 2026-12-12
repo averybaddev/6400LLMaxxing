@@ -1,0 +1,20 @@
+{
+ "tok_s": 83.13,
+ "n_gen": 502,
+ "drafted": 503,
+ "accepted": 309,
+ "gpu": {
+  "power_w_mean": 40.25373134328358,
+  "sclk_mhz_mean": 2286.955223880597,
+  "sclk_mhz_min": 2155,
+  "edge_c_max": 55.0,
+  "junction_c_max": 69.0,
+  "vram_used_mib_peak": 3851,
+  "n_busy_samples": 67
+ },
+ "engine": "ours",
+ "config": "ngram+draft",
+ "prompt": "summarize",
+ "rep": 0,
+ "cooldown_s": 4.0
+}

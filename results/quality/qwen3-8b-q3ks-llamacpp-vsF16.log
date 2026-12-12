@@ -1,0 +1,6 @@
+0.00.257.305 W common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to 99, abort
+0.00.301.107 W load: control-looking token: 128247 '</s>' was not control-type; this is probably a bug in the model. its type will be overridden
+0.03.937.382 I cmn          init: llama threadpool init, n_threads = 6
+0.03.997.882 I 
+0.03.997.946 I system_info: n_threads = 6 (n_threads_batch = 6) / 12 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.04.040.540 I kl_divergence: computing over 100 chunks, n_ctx=512, batch_size=2048, n_seq=4
