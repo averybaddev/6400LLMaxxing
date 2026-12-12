@@ -1,0 +1,38 @@
+{
+ "engine": "ours-vulkan",
+ "tag": "ternary-bonsai-8-ours",
+ "model": "Ternary-Bonsai-8B-Q2_0_g64.gguf",
+ "model_sha256": null,
+ "workload": "pp2048",
+ "rep": 1,
+ "extra_args": [],
+ "cooldown_s": 2.0,
+ "start_gpu": {
+  "t": 1797076038.8521984,
+  "power_w": 11.0,
+  "edge_c": 51.0,
+  "junction_c": 52.0,
+  "sclk_mhz": 0,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ },
+ "tok_s": 317.8,
+ "seconds": 6.4443,
+ "tokens": 2048,
+ "process_wall_s": 17.592665672302246,
+ "engine_info": {
+  "build_commit": "b865c23",
+  "dirty": true
+ },
+ "telemetry": {
+  "power_w_mean": 39.031496062992126,
+  "sclk_mhz_mean": 2301.3385826771655,
+  "sclk_mhz_min": 2277,
+  "edge_c_max": 55.0,
+  "junction_c_max": 72.0,
+  "vram_used_mib_peak": 2954,
+  "n_busy_samples": 127
+ },
+ "energy_j_per_tok": 0.1228177975550413
+}

@@ -1,0 +1,51 @@
+{
+ "engine": "llamacpp-vulkan",
+ "tag": "bonsai-8b-q1_0-llamacpp",
+ "model": "Bonsai-8B-Q1_0.gguf",
+ "model_sha256": null,
+ "workload": "pp2048",
+ "rep": 0,
+ "extra_args": [
+  "-fa",
+  "1",
+  "-ub",
+  "512"
+ ],
+ "cooldown_s": 2.0,
+ "start_gpu": {
+  "t": 1797075656.7844214,
+  "power_w": 10.0,
+  "edge_c": 51.0,
+  "junction_c": 52.0,
+  "sclk_mhz": 0,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ },
+ "tok_s": 268.179528,
+ "seconds": 7.636675379,
+ "tokens": 2048,
+ "process_wall_s": 16.25869607925415,
+ "engine_info": {
+  "build_commit": "cc063c9",
+  "build_number": 1,
+  "backends": "Vulkan",
+  "n_batch": 2048,
+  "n_ubatch": 512,
+  "type_k": "f16",
+  "type_v": "f16",
+  "flash_attn": 1,
+  "model_type": "qwen3 8B Q1_0",
+  "model_size": 1152704128
+ },
+ "telemetry": {
+  "power_w_mean": 42.421052631578945,
+  "sclk_mhz_mean": 2198.8026315789475,
+  "sclk_mhz_min": 2155,
+  "edge_c_max": 57.0,
+  "junction_c_max": 75.0,
+  "vram_used_mib_peak": 1702,
+  "n_busy_samples": 152
+ },
+ "energy_j_per_tok": 0.15818154707013632
+}

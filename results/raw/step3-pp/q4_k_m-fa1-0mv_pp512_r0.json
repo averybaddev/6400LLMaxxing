@@ -1,0 +1,51 @@
+{
+ "engine": "llamacpp-vulkan",
+ "tag": "q4_k_m-fa1-0mv",
+ "model": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+ "model_sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+ "workload": "pp512",
+ "rep": 0,
+ "extra_args": [
+  "-fa",
+  "1",
+  "-ub",
+  "512"
+ ],
+ "cooldown_s": 0.0,
+ "start_gpu": {
+  "t": 1797074401.4152102,
+  "power_w": 11.0,
+  "edge_c": 50.0,
+  "junction_c": 52.0,
+  "sclk_mhz": 11,
+  "mclk_mhz": 1000,
+  "busy_pct": 1,
+  "vram_used_mib": 59
+ },
+ "tok_s": 549.796983,
+ "seconds": 0.931252837,
+ "tokens": 512,
+ "process_wall_s": 3.818246603012085,
+ "engine_info": {
+  "build_commit": "cc063c9",
+  "build_number": 1,
+  "backends": "Vulkan",
+  "n_batch": 2048,
+  "n_ubatch": 512,
+  "type_k": "f16",
+  "type_v": "f16",
+  "flash_attn": 1,
+  "model_type": "qwen3 4B Q4_K - Medium",
+  "model_size": 2491323904
+ },
+ "telemetry": {
+  "power_w_mean": 40.421052631578945,
+  "sclk_mhz_mean": 2254.3684210526317,
+  "sclk_mhz_min": 1994,
+  "edge_c_max": 55.0,
+  "junction_c_max": 72.0,
+  "vram_used_mib_peak": 2832,
+  "n_busy_samples": 19
+ },
+ "energy_j_per_tok": 0.07351996078810594
+}

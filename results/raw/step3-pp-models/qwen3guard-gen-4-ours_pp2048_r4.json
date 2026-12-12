@@ -1,0 +1,38 @@
+{
+ "engine": "ours-vulkan",
+ "tag": "qwen3guard-gen-4-ours",
+ "model": "Qwen3Guard-Gen-4B.Q4_K_M.gguf",
+ "model_sha256": null,
+ "workload": "pp2048",
+ "rep": 4,
+ "extra_args": [],
+ "cooldown_s": 2.0,
+ "start_gpu": {
+  "t": 1797075312.7462678,
+  "power_w": 10.0,
+  "edge_c": 52.0,
+  "junction_c": 52.0,
+  "sclk_mhz": 0,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ },
+ "tok_s": 524.77,
+ "seconds": 3.9026,
+ "tokens": 2048,
+ "process_wall_s": 9.869220733642578,
+ "engine_info": {
+  "build_commit": "b865c23",
+  "dirty": true
+ },
+ "telemetry": {
+  "power_w_mean": 40.6025641025641,
+  "sclk_mhz_mean": 2302.128205128205,
+  "sclk_mhz_min": 2275,
+  "edge_c_max": 56.0,
+  "junction_c_max": 73.0,
+  "vram_used_mib_peak": 3327,
+  "n_busy_samples": 78
+ },
+ "energy_j_per_tok": 0.07737211369278751
+}

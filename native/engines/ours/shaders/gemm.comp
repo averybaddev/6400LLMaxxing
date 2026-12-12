@@ -39,70 +39,102 @@ vec2 scale_min(uvec4 h, uint s) {
 }
 #endif
 #if QT == 6
-shared int Wsi[BM][8];    // Q6_K: int8 scale per 16
-shared float Wd[BM];
+shared float Wsf[BM][8];  // Q6_K: d * int8 scale, per 16 positions (float: 32-bit integer multiplies are quarter rate)
 #endif
 
-void load_w(uint m0, uint st) {  // K step st: positions 128 st .. 128 st + 127
-  uint tid = gl_LocalInvocationID.x;
+// Tile loads in two halves, so the next K step's global loads fly while this step computes:
+// fetch_* = global loads into registers (item e = tid + 256 t), store_* = unpack into LDS.
+#if QT == 2
+const uint NWI = BM * 8 / 256;
+#else
+const uint NWI = BM * 4 / 256;
+#endif
+struct WF {
 #if QT == 4
-  const uint NB = K / 256; uint kb = st / 2, hf = st % 2; U4 Q = U4(pc.a0), H = U4(pc.a1);
-  for (uint e = tid; e < BM * 4; e += 256) {  // qs uvec4 i = 4hf + w: low nibbles = positions 64j+16h.., high = +32 (j = i/2, h = i&1)
-    uint r = e / 4, w = e % 4, row = min(m0 + r, pc.u0 - 1u);
-    uvec4 q = Q.v[(row * NB + kb) * 8 + 4 * hf + w]; uint jl = w >> 1, h = w & 1;
-    wst(r, 4 * jl + h, q & 0x0F0F0F0Fu); wst(r, 4 * jl + h + 2, (q >> 4) & 0x0F0F0F0Fu);
-  }
-  for (uint e = tid; e < BM * 4; e += 256) {
-    uint r = e / 4, sl = e % 4, row = min(m0 + r, pc.u0 - 1u);
-    uvec4 hd = H.v[row * NB + kb]; vec2 dm = unpackHalf2x16(hd.x), sm = scale_min(hd, 4 * hf + sl);
-    Wsc[r][sl] = dm.x * sm.x; Wmn[r][sl] = dm.y * sm.y;
-  }
+  uvec4 q[NWI], h[NWI];
 #elif QT == 6
-  const uint NB = K / 256; uint kb = st / 2, n = st % 2; U4 Q = U4(pc.a0), S = U4(pc.a1); F16 Dh = F16(pc.a2);
-  for (uint e = tid; e < BM * 2; e += 256) {  // half n = units 2n + lh; group g of a unit = local positions 32g + 16lh
-    uint r = e / 2, lh = e % 2, row = min(m0 + r, pc.u0 - 1u), qi = ((row * NB + kb) * 4 + 2 * n + lh) * 3;
-    uvec4 A = Q.v[qi], B = Q.v[qi + 1], C = Q.v[qi + 2];
-    for (uint g = 0; g < 4; g++) {
-      uvec4 src = (g & 1) == 0 ? A : B;
-      uvec4 q = ((g < 2 ? src : src >> 4) & 0x0F0F0F0Fu) | (((C >> (2 * g)) & 0x03030303u) << 4);
+  uvec4 src[NWI], c[NWI], sc[NWI]; float d[NWI];
+#else
+  uint u[NWI]; float d[NWI];
+#endif
+};
+WF fetch_w(uint m0, uint st) {
+  WF f; uint tid = gl_LocalInvocationID.x;
+  for (uint t = 0; t < NWI; t++) {
+    uint e = tid + 256 * t;
+#if QT == 4
+    const uint NB = K / 256; uint r = e / 4, w = e % 4, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + st / 2;
+    f.q[t] = U4(pc.a0).v[blk * 8 + 4 * (st % 2) + w]; f.h[t] = U4(pc.a1).v[blk];
+#elif QT == 6
+    const uint NB = K / 256; uint r = e / 4, lh = (e >> 1) & 1, sel = e & 1, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + st / 2;
+    uint qi = (blk * 4 + 2 * (st % 2) + lh) * 3;
+    f.src[t] = U4(pc.a0).v[qi + sel]; f.c[t] = U4(pc.a0).v[qi + 2]; f.sc[t] = U4(pc.a1).v[blk]; f.d[t] = float(F16(pc.a2).v[blk]);
+#elif QT == 1
+    const uint NB = K / 128; uint r = e / 4, c = e % 4, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + st;
+    f.u[t] = U4(pc.a0).v[blk][c]; f.d[t] = float(F16(pc.a1).v[blk]);
+#else
+    const uint NB = K / 64; uint r = e / 8, w = e % 8, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + 2 * st + w / 4;
+    f.u[t] = U4(pc.a0).v[blk][w % 4]; f.d[t] = float(F16(pc.a1).v[blk]);
+#endif
+  }
+  return f;
+}
+void store_w(WF f, uint st) {
+  uint tid = gl_LocalInvocationID.x;
+  for (uint t = 0; t < NWI; t++) {
+    uint e = tid + 256 * t;
+#if QT == 4
+    // qs uvec4 i = 4hf + w: low nibbles = positions 64j+16h.., high = +32 (j = i/2, h = i&1); item (r, w) also does scale w
+    uint r = e / 4, w = e % 4, jl = w >> 1, h = w & 1;
+    wst(r, 4 * jl + h, f.q[t] & 0x0F0F0F0Fu); wst(r, 4 * jl + h + 2, (f.q[t] >> 4) & 0x0F0F0F0Fu);
+    vec2 dm = unpackHalf2x16(f.h[t].x), sm = scale_min(f.h[t], 4 * (st % 2) + w);
+    Wsc[r][w] = dm.x * sm.x; Wmn[r][w] = dm.y * sm.y;
+#elif QT == 6
+    // item (r, lh, sel): unit 2n + lh, source A (sel 0) or B (sel 1) -> groups g = sel, sel + 2; local index 2g + lh
+    uint r = e / 4, lh = (e >> 1) & 1, sel = e & 1, n = st % 2;
+    for (uint hi = 0; hi < 2; hi++) {
+      uint g = sel + 2 * hi;
+      uvec4 q = ((hi == 0 ? f.src[t] : f.src[t] >> 4) & 0x0F0F0F0Fu) | (((f.c[t] >> (2 * g)) & 0x03030303u) << 4);
       uvec4 m = q ^ 0x20202020u, sg = m & 0x20202020u;  // q - 32 as int8 per byte, no carries
       wst(r, 2 * g + lh, m | (sg << 1) | (sg << 2));
+      uint k = 8 * n + lh + 2 * g;
+      Wsf[r][2 * g + lh] = f.d[t] * float(bitfieldExtract(int(f.sc[t][k >> 2]), int(8 * (k & 3)), 8));
     }
-  }
-  for (uint e = tid; e < BM * 8; e += 256) {  // local scale index 2g + lh = global 8n + lh + 2g
-    uint r = e / 8, k = 8 * n + e % 8, row = min(m0 + r, pc.u0 - 1u);
-    Wsi[r][e % 8] = bitfieldExtract(int(S.v[row * NB + kb][k >> 2]), int(8 * (k & 3)), 8);
-  }
-  for (uint r = tid; r < BM; r += 256) Wd[r] = float(Dh.v[min(m0 + r, pc.u0 - 1u) * NB + kb]);
 #elif QT == 1
-  const uint NB = K / 128; U4 Q = U4(pc.a0); F16 Dh = F16(pc.a1);
-  for (uint e = tid; e < BM * 4; e += 256) {  // block st: 4 uints of 32 positions
-    uint r = e / 4, c = e % 4, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + st;
-    uint bits = Q.v[blk][c], o[8];
+    uint r = e / 4, c = e % 4, bits = f.u[t], o[8];
     for (uint n = 0; n < 8; n++) o[n] = ~((((bits >> (4 * n)) & 0xFu) * 0x00204081u & 0x01010101u) * 0xFEu);  // bit ? +1 : -1
     wst(r, 2 * c, uvec4(o[0], o[1], o[2], o[3])); wst(r, 2 * c + 1, uvec4(o[4], o[5], o[6], o[7]));
-    Wsc[r][c] = float(Dh.v[blk]);
-  }
+    Wsc[r][c] = f.d[t];
 #else
-  const uint NB = K / 64; U4 Q = U4(pc.a0); F16 Dh = F16(pc.a1);
-  for (uint e = tid; e < BM * 8; e += 256) {  // blocks 2st, 2st+1: 4 uints of 16 positions; bits repacked: (u >> 2k) & 3.. = 4k..4k+3
-    uint r = e / 8, w = e % 8, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + 2 * st + w / 4, u = Q.v[blk][w % 4];
-    uvec4 o;
-    for (uint k = 0; k < 4; k++) o[k] = (((u >> (2 * k)) & 0x03030303u) + 0x7F7F7F7Fu) ^ 0x80808080u;  // q - 1 as int8
+    uint r = e / 8, w = e % 8; uvec4 o;  // bits repacked: (u >> 2k) & 3.. = positions 4k..4k+3
+    for (uint k = 0; k < 4; k++) o[k] = (((f.u[t] >> (2 * k)) & 0x03030303u) + 0x7F7F7F7Fu) ^ 0x80808080u;  // q - 1 as int8
     wst(r, w, o);
-    if ((w & 1u) == 0u) Wsc[r][w / 2] = float(Dh.v[blk]);
-  }
+    if ((w & 1u) == 0u) Wsc[r][w / 2] = f.d[t];
 #endif
+  }
 }
 
-void load_x(uint n0, uint st) {
-  uint tid = gl_LocalInvocationID.x; U4 XQ = U4(pc.a3); F32 XD = F32(pc.a4), XS = F32(pc.a5);
-  for (uint e = tid; e < BN * 8; e += 256) { uint c = e / 8, i = e % 8, t = min(n0 + c, pc.u1 - 1u); Xq[(c) * RS + i] = XQ.v[t * (K / 16) + st * 8 + i]; }
-  for (uint e = tid; e < BN * 4; e += 256) {
-    uint c = e / 4, sb = e % 4, t = min(n0 + c, pc.u1 - 1u);
-    Xd[c][sb] = XD.v[t * (K / 32) + st * 4 + sb];
+const uint NXI = BN * 8 / 256, NXS = BN * 4 / 256;
+struct XF { uvec4 q[NXI]; float d[NXS], s[NXS]; };
+XF fetch_x(uint n0, uint st) {
+  XF f; uint tid = gl_LocalInvocationID.x;
+  for (uint t = 0; t < NXI; t++) { uint e = tid + 256 * t, c = e / 8, i = e % 8, tk = min(n0 + c, pc.u1 - 1u); f.q[t] = U4(pc.a3).v[tk * (K / 16) + st * 8 + i]; }
+  for (uint t = 0; t < NXS; t++) {
+    uint e = tid + 256 * t, c = e / 4, sb = e % 4, tk = min(n0 + c, pc.u1 - 1u);
+    f.d[t] = F32(pc.a4).v[tk * (K / 32) + st * 4 + sb];
 #if QT == 4
-    Xs[c][sb] = XS.v[t * (K / 32) + st * 4 + sb];
+    f.s[t] = F32(pc.a5).v[tk * (K / 32) + st * 4 + sb];
+#endif
+  }
+  return f;
+}
+void store_x(XF f) {
+  uint tid = gl_LocalInvocationID.x;
+  for (uint t = 0; t < NXI; t++) { uint e = tid + 256 * t; Xq[(e / 8) * RS + e % 8] = f.q[t]; }
+  for (uint t = 0; t < NXS; t++) {
+    uint e = tid + 256 * t; Xd[e / 4][e % 4] = f.d[t];
+#if QT == 4
+    Xs[e / 4][e % 4] = f.s[t];
 #endif
   }
 }
@@ -111,9 +143,11 @@ void main() {
   uint m0 = gl_WorkGroupID.x * BM, n0 = gl_WorkGroupID.y * BN, tid = gl_LocalInvocationID.x, tr = tid % 16, tc = tid / 16;
   float acc[TM][TN];
   for (uint i = 0; i < TM; i++) for (uint j = 0; j < TN; j++) acc[i][j] = 0.0;
+  WF wf = fetch_w(m0, 0); XF xf = fetch_x(n0, 0);
   for (uint st = 0; st < K / 128; st++) {
-    load_w(m0, st); load_x(n0, st);
+    store_w(wf, st); store_x(xf);
     barrier();
+    if (st + 1 < K / 128) { wf = fetch_w(m0, st + 1); xf = fetch_x(n0, st + 1); }  // in flight during this step's math
     [[dont_unroll]] for (uint sb = 0; sb < 4; sb++) {  // 32 positions: two uvec4 per row and per token
       uvec4 a0[TM], a1[TM], b0[TN], b1[TN]; float xd[TN];
       for (uint i = 0; i < TM; i++) { a0[i] = wld(tr + 16 * i, 2 * sb); a1[i] = wld(tr + 16 * i, 2 * sb + 1); }
@@ -121,7 +155,7 @@ void main() {
       for (uint i = 0; i < TM; i++) {
         uint r = tr + 16 * i;
 #if QT == 6
-        float wd = Wd[r]; int w0 = Wsi[r][2 * sb], w1 = Wsi[r][2 * sb + 1];
+        float w0 = Wsf[r][2 * sb], w1 = Wsf[r][2 * sb + 1];
 #else
         float ws = Wsc[r][sb];
 #endif
@@ -135,7 +169,7 @@ void main() {
             s1 = dotPacked4x8AccSatEXT(int(a1[i][k]), int(b1[j][k]), s1);
           }
 #if QT == 6
-          acc[i][j] += wd * xd[j] * float(w0 * s0 + w1 * s1);
+          acc[i][j] += xd[j] * (w0 * float(s0) + w1 * float(s1));
 #elif QT == 4
           acc[i][j] += ws * xd[j] * float(s0 + s1) - wm * Xs[tc + 16 * j][sb];
 #else

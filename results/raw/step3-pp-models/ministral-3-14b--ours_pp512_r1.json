@@ -1,0 +1,38 @@
+{
+ "engine": "ours-vulkan",
+ "tag": "ministral-3-14b--ours",
+ "model": "Ministral-3-14B-Q1_0-speedtest.gguf",
+ "model_sha256": null,
+ "workload": "pp512",
+ "rep": 1,
+ "extra_args": [],
+ "cooldown_s": 2.0,
+ "start_gpu": {
+  "t": 1797076325.7190878,
+  "power_w": 10.0,
+  "edge_c": 53.0,
+  "junction_c": 55.0,
+  "sclk_mhz": 0,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ },
+ "tok_s": 218.4,
+ "seconds": 2.3443,
+ "tokens": 512,
+ "process_wall_s": 6.48227858543396,
+ "engine_info": {
+  "build_commit": "b865c23",
+  "dirty": true
+ },
+ "telemetry": {
+  "power_w_mean": 39.5531914893617,
+  "sclk_mhz_mean": 2296.021276595745,
+  "sclk_mhz_min": 1954,
+  "edge_c_max": 58.0,
+  "junction_c_max": 74.0,
+  "vram_used_mib_peak": 3084,
+  "n_busy_samples": 47
+ },
+ "energy_j_per_tok": 0.18110435663627153
+}
