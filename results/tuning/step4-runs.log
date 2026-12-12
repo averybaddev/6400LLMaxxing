@@ -1,0 +1,333 @@
+++ dirname tools/step4_runs.sh
++ cd tools/..
++ M4=/home/localai-admin/models/Qwen3-4B-Instruct-2507/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
++ M8=/mnt/ssd1tb/models/Qwen3-8B-unsloth/Qwen3-8B-Q3_K_S.gguf
++ D=/mnt/ssd1tb/models/Qwen3-0.6B-unsloth/Qwen3-0.6B-Q6_K.gguf
++ OURS=build/native/engines/ours/ours
++ LB=native/engines/llamacpp/build/bin
++ REF4=/home/localai-admin/models/ref/qwen3-4b-2507-f16-wt2-c512-100.kld
++ OURS_VERIFY=4
++ build/native/engines/ours/ours kld /home/localai-admin/models/Qwen3-4B-Instruct-2507/Qwen3-4B-Instruct-2507-Q4_K_M.gguf /home/localai-admin/models/ref/qwen3-4b-2507-f16-wt2-c512-100.kld 100
++ OURS_KV8=1
++ OURS_PREFILL=1
++ build/native/engines/ours/ours kld /home/localai-admin/models/Qwen3-4B-Instruct-2507/Qwen3-4B-Instruct-2507-Q4_K_M.gguf /home/localai-admin/models/ref/qwen3-4b-2507-f16-wt2-c512-100.kld 100
++ GGML_VK_VISIBLE_DEVICES=0
++ native/engines/llamacpp/build/bin/llama-perplexity -m /home/localai-admin/models/Qwen3-4B-Instruct-2507/Qwen3-4B-Instruct-2507-Q4_K_M.gguf -ngl 99 -c 512 -fa on -ctk q8_0 -ctv q8_0 --kl-divergence-base /home/localai-admin/models/ref/qwen3-4b-2507-f16-wt2-c512-100.kld --kl-divergence
++ B8=/mnt/ssd1tb/models/ref-kld/Qwen3-8B-Q3_K_S-llamacpp-wt2-c512-100.kld
++ '[' -f /mnt/ssd1tb/models/ref-kld/Qwen3-8B-Q3_K_S-llamacpp-wt2-c512-100.kld ']'
++ GGML_VK_VISIBLE_DEVICES=0
++ native/engines/llamacpp/build/bin/llama-perplexity -m /mnt/ssd1tb/models/Qwen3-8B-unsloth/Qwen3-8B-Q3_K_S.gguf -ngl 99 -c 512 -fa on --chunks 100 -f /home/localai-admin/models/datasets/dl/wikitext-2-raw/wiki.test.raw --kl-divergence-base /mnt/ssd1tb/models/ref-kld/Qwen3-8B-Q3_K_S-llamacpp-wt2-c512-100.kld
++ OURS_CTX=2048
++ OURS_PREFILL=1
++ build/native/engines/ours/ours kld /mnt/ssd1tb/models/Qwen3-8B-unsloth/Qwen3-8B-Q3_K_S.gguf /mnt/ssd1tb/models/ref-kld/Qwen3-8B-Q3_K_S-llamacpp-wt2-c512-100.kld 100
++ OURS_CTX=2048
++ OURS_KV8=1
++ OURS_PREFILL=1
++ build/native/engines/ours/ours kld /mnt/ssd1tb/models/Qwen3-8B-unsloth/Qwen3-8B-Q3_K_S.gguf /mnt/ssd1tb/models/ref-kld/Qwen3-8B-Q3_K_S-llamacpp-wt2-c512-100.kld 100
++ python3 tools/bench.py llamacpp --model /mnt/ssd1tb/models/Qwen3-8B-unsloth/Qwen3-8B-Q3_K_S.gguf --tag 8b-q3ks-fa1 --workloads pp512,pp2048,tg128,tg512 --session step4-8b -- -fa 1 -ub 512
+8b-q3ks-fa1 pp512 r0: 261.65 tok/s  41.8 W  sclk 2238  59C  wait 0s
+8b-q3ks-fa1 pp512 r1: 261.92 tok/s  42.1 W  sclk 2243  58C  wait 2s
+8b-q3ks-fa1 pp512 r2: 261.83 tok/s  42.0 W  sclk 2244  57C  wait 2s
+8b-q3ks-fa1 pp512 r3: 262.00 tok/s  42.1 W  sclk 2246  57C  wait 2s
+8b-q3ks-fa1 pp512 r4: 262.31 tok/s  42.0 W  sclk 2248  57C  wait 2s
+8b-q3ks-fa1 pp2048 r0: 244.67 tok/s  42.3 W  sclk 2253  58C  wait 2s
+8b-q3ks-fa1 pp2048 r1: 244.64 tok/s  42.3 W  sclk 2251  59C  wait 2s
+8b-q3ks-fa1 pp2048 r2: 244.59 tok/s  42.3 W  sclk 2251  59C  wait 2s
+8b-q3ks-fa1 pp2048 r3: 244.64 tok/s  42.3 W  sclk 2250  59C  wait 2s
+8b-q3ks-fa1 pp2048 r4: 244.53 tok/s  42.3 W  sclk 2248  59C  wait 2s
+8b-q3ks-fa1 tg128 r0: 27.96 tok/s  42.3 W  sclk 2177  57C  wait 2s
+8b-q3ks-fa1 tg128 r1: 27.98 tok/s  42.3 W  sclk 2180  56C  wait 2s
+8b-q3ks-fa1 tg128 r2: 27.98 tok/s  42.2 W  sclk 2180  56C  wait 2s
+8b-q3ks-fa1 tg128 r3: 28.00 tok/s  42.3 W  sclk 2181  56C  wait 2s
+8b-q3ks-fa1 tg128 r4: 27.99 tok/s  42.3 W  sclk 2181  56C  wait 2s
+8b-q3ks-fa1 tg512 r0: 27.72 tok/s  42.4 W  sclk 2172  58C  wait 2s
+8b-q3ks-fa1 tg512 r1: 27.70 tok/s  42.4 W  sclk 2173  58C  wait 2s
+8b-q3ks-fa1 tg512 r2: 27.70 tok/s  42.4 W  sclk 2173  59C  wait 2s
+8b-q3ks-fa1 tg512 r3: 27.66 tok/s  42.5 W  sclk 2170  59C  wait 2s
+8b-q3ks-fa1 tg512 r4: 27.65 tok/s  42.4 W  sclk 2167  59C  wait 2s
+8b-q3ks-fa1              pp2048   n=5 median   244.64 tok/s [244.53-244.67]  42.3 W  0.173 J/tok  VRAM 4028 MiB
+8b-q3ks-fa1              pp512    n=5 median   261.92 tok/s [261.65-262.31]  42.0 W  0.160 J/tok  VRAM 3804 MiB
+8b-q3ks-fa1              tg128    n=5 median    27.98 tok/s [27.96-28.00]  42.3 W  1.511 J/tok  VRAM 3512 MiB
+8b-q3ks-fa1              tg512    n=5 median    27.70 tok/s [27.65-27.72]  42.4 W  1.532 J/tok  VRAM 3795 MiB
++ python3 tools/bench.py llamacpp --model /mnt/ssd1tb/models/Qwen3-8B-unsloth/Qwen3-8B-Q3_K_S.gguf --tag 8b-q3ks-fa1-kvq8 --workloads pp512,pp2048,tg128,tg512 --session step4-8b -- -fa 1 -ub 512 -ctk q8_0 -ctv q8_0
+8b-q3ks-fa1-kvq8 pp512 r0: 259.99 tok/s  41.8 W  sclk 2223  59C  wait 0s
+8b-q3ks-fa1-kvq8 pp512 r1: 260.31 tok/s  42.0 W  sclk 2243  58C  wait 2s
+8b-q3ks-fa1-kvq8 pp512 r2: 260.62 tok/s  42.0 W  sclk 2246  57C  wait 2s
+8b-q3ks-fa1-kvq8 pp512 r3: 260.61 tok/s  42.0 W  sclk 2245  57C  wait 2s
+8b-q3ks-fa1-kvq8 pp512 r4: 260.68 tok/s  42.0 W  sclk 2246  56C  wait 2s
+8b-q3ks-fa1-kvq8 pp2048 r0: 242.96 tok/s  42.1 W  sclk 2256  58C  wait 2s
+8b-q3ks-fa1-kvq8 pp2048 r1: 242.97 tok/s  42.2 W  sclk 2256  58C  wait 2s
+8b-q3ks-fa1-kvq8 pp2048 r2: 242.91 tok/s  42.2 W  sclk 2254  58C  wait 2s
+8b-q3ks-fa1-kvq8 pp2048 r3: 242.75 tok/s  42.2 W  sclk 2254  59C  wait 2s
+8b-q3ks-fa1-kvq8 pp2048 r4: 242.92 tok/s  42.2 W  sclk 2252  59C  wait 2s
+8b-q3ks-fa1-kvq8 tg128 r0: 27.57 tok/s  42.1 W  sclk 2195  57C  wait 2s
+8b-q3ks-fa1-kvq8 tg128 r1: 27.58 tok/s  42.0 W  sclk 2191  56C  wait 2s
+8b-q3ks-fa1-kvq8 tg128 r2: 27.58 tok/s  42.1 W  sclk 2191  56C  wait 2s
+8b-q3ks-fa1-kvq8 tg128 r3: 27.59 tok/s  42.0 W  sclk 2193  56C  wait 2s
+8b-q3ks-fa1-kvq8 tg128 r4: 27.58 tok/s  42.1 W  sclk 2185  56C  wait 2s
+8b-q3ks-fa1-kvq8 tg512 r0: 27.35 tok/s  42.4 W  sclk 2190  58C  wait 2s
+8b-q3ks-fa1-kvq8 tg512 r1: 27.34 tok/s  42.4 W  sclk 2190  58C  wait 2s
+8b-q3ks-fa1-kvq8 tg512 r2: 27.34 tok/s  42.4 W  sclk 2190  58C  wait 2s
+8b-q3ks-fa1-kvq8 tg512 r3: 27.33 tok/s  42.4 W  sclk 2189  59C  wait 2s
+8b-q3ks-fa1-kvq8 tg512 r4: 27.32 tok/s  42.4 W  sclk 2189  59C  wait 2s
+8b-q3ks-fa1              pp2048   n=5 median   244.64 tok/s [244.53-244.67]  42.3 W  0.173 J/tok  VRAM 4028 MiB
+8b-q3ks-fa1              pp512    n=5 median   261.92 tok/s [261.65-262.31]  42.0 W  0.160 J/tok  VRAM 3804 MiB
+8b-q3ks-fa1              tg128    n=5 median    27.98 tok/s [27.96-28.00]  42.3 W  1.511 J/tok  VRAM 3512 MiB
+8b-q3ks-fa1              tg512    n=5 median    27.70 tok/s [27.65-27.72]  42.4 W  1.532 J/tok  VRAM 3795 MiB
+8b-q3ks-fa1-kvq8         pp2048   n=5 median   242.92 tok/s [242.75-242.97]  42.2 W  0.174 J/tok  VRAM 3896 MiB
+8b-q3ks-fa1-kvq8         pp512    n=5 median   260.61 tok/s [259.99-260.68]  42.0 W  0.161 J/tok  VRAM 3773 MiB
+8b-q3ks-fa1-kvq8         tg128    n=5 median    27.58 tok/s [27.57-27.59]  42.1 W  1.526 J/tok  VRAM 3498 MiB
+8b-q3ks-fa1-kvq8         tg512    n=5 median    27.34 tok/s [27.32-27.35]  42.4 W  1.552 J/tok  VRAM 3764 MiB
++ OURS_CTX=2304
++ python3 tools/bench.py ours --model /mnt/ssd1tb/models/Qwen3-8B-unsloth/Qwen3-8B-Q3_K_S.gguf --tag 8b-q3ks --workloads pp512,pp2048,tg128,tg512 --session step4-8b
+8b-q3ks pp512 r0: 285.95 tok/s  38.4 W  sclk 2305  58C  wait 0s
+8b-q3ks pp512 r1: 285.71 tok/s  38.5 W  sclk 2305  57C  wait 2s
+8b-q3ks pp512 r2: 285.75 tok/s  38.4 W  sclk 2304  56C  wait 2s
+8b-q3ks pp512 r3: 285.78 tok/s  38.5 W  sclk 2305  56C  wait 2s
+8b-q3ks pp512 r4: 285.68 tok/s  38.5 W  sclk 2305  56C  wait 2s
+8b-q3ks pp2048 r0: 271.25 tok/s  39.1 W  sclk 2304  57C  wait 2s
+8b-q3ks pp2048 r1: 271.31 tok/s  39.1 W  sclk 2305  57C  wait 2s
+8b-q3ks pp2048 r2: 271.31 tok/s  39.1 W  sclk 2304  57C  wait 2s
+8b-q3ks pp2048 r3: 271.28 tok/s  39.1 W  sclk 2304  57C  wait 2s
+8b-q3ks pp2048 r4: 271.36 tok/s  39.2 W  sclk 2305  57C  wait 2s
+8b-q3ks tg128 r0: 33.12 tok/s  41.6 W  sclk 2307  56C  wait 2s
+8b-q3ks tg128 r1: 33.13 tok/s  40.9 W  sclk 2282  56C  wait 2s
+8b-q3ks tg128 r2: 33.11 tok/s  41.0 W  sclk 2291  55C  wait 2s
+8b-q3ks tg128 r3: 33.11 tok/s  41.6 W  sclk 2308  55C  wait 2s
+8b-q3ks tg128 r4: 33.11 tok/s  41.6 W  sclk 2308  55C  wait 2s
+8b-q3ks tg512 r0: 32.84 tok/s  41.8 W  sclk 2308  57C  wait 2s
+8b-q3ks tg512 r1: 32.84 tok/s  41.6 W  sclk 2302  58C  wait 2s
+8b-q3ks tg512 r2: 32.84 tok/s  41.8 W  sclk 2307  58C  wait 2s
+8b-q3ks tg512 r3: 32.84 tok/s  41.8 W  sclk 2308  58C  wait 2s
+8b-q3ks tg512 r4: 32.84 tok/s  41.8 W  sclk 2308  58C  wait 2s
+8b-q3ks                  pp2048   n=5 median   271.31 tok/s [271.25-271.36]  39.1 W  0.144 J/tok  VRAM 3894 MiB
+8b-q3ks                  pp512    n=5 median   285.75 tok/s [285.68-285.95]  38.5 W  0.135 J/tok  VRAM 3894 MiB
+8b-q3ks                  tg128    n=5 median    33.11 tok/s [33.11-33.13]  41.6 W  1.255 J/tok  VRAM 3773 MiB
+8b-q3ks                  tg512    n=5 median    32.84 tok/s [32.84-32.84]  41.8 W  1.273 J/tok  VRAM 3774 MiB
+8b-q3ks-fa1              pp2048   n=5 median   244.64 tok/s [244.53-244.67]  42.3 W  0.173 J/tok  VRAM 4028 MiB
+8b-q3ks-fa1              pp512    n=5 median   261.92 tok/s [261.65-262.31]  42.0 W  0.160 J/tok  VRAM 3804 MiB
+8b-q3ks-fa1              tg128    n=5 median    27.98 tok/s [27.96-28.00]  42.3 W  1.511 J/tok  VRAM 3512 MiB
+8b-q3ks-fa1              tg512    n=5 median    27.70 tok/s [27.65-27.72]  42.4 W  1.532 J/tok  VRAM 3795 MiB
+8b-q3ks-fa1-kvq8         pp2048   n=5 median   242.92 tok/s [242.75-242.97]  42.2 W  0.174 J/tok  VRAM 3896 MiB
+8b-q3ks-fa1-kvq8         pp512    n=5 median   260.61 tok/s [259.99-260.68]  42.0 W  0.161 J/tok  VRAM 3773 MiB
+8b-q3ks-fa1-kvq8         tg128    n=5 median    27.58 tok/s [27.57-27.59]  42.1 W  1.526 J/tok  VRAM 3498 MiB
+8b-q3ks-fa1-kvq8         tg512    n=5 median    27.34 tok/s [27.32-27.35]  42.4 W  1.552 J/tok  VRAM 3764 MiB
++ OURS_CTX=2304
++ OURS_KV8=1
++ python3 tools/bench.py ours --model /mnt/ssd1tb/models/Qwen3-8B-unsloth/Qwen3-8B-Q3_K_S.gguf --tag 8b-q3ks-kv8 --workloads pp512,pp2048,tg128,tg512 --session step4-8b
+8b-q3ks-kv8 pp512 r0: 285.41 tok/s  38.5 W  sclk 2304  58C  wait 0s
+8b-q3ks-kv8 pp512 r1: 285.23 tok/s  38.5 W  sclk 2304  57C  wait 2s
+8b-q3ks-kv8 pp512 r2: 285.32 tok/s  38.5 W  sclk 2305  56C  wait 2s
+8b-q3ks-kv8 pp512 r3: 285.38 tok/s  38.5 W  sclk 2304  56C  wait 2s
+8b-q3ks-kv8 pp512 r4: 285.30 tok/s  38.5 W  sclk 2305  56C  wait 2s
+8b-q3ks-kv8 pp2048 r0: 269.60 tok/s  39.2 W  sclk 2304  57C  wait 2s
+8b-q3ks-kv8 pp2048 r1: 269.58 tok/s  39.2 W  sclk 2304  57C  wait 2s
+8b-q3ks-kv8 pp2048 r2: 269.57 tok/s  39.2 W  sclk 2304  57C  wait 2s
+8b-q3ks-kv8 pp2048 r3: 269.55 tok/s  39.2 W  sclk 2304  57C  wait 2s
+8b-q3ks-kv8 pp2048 r4: 269.49 tok/s  39.2 W  sclk 2304  57C  wait 2s
+8b-q3ks-kv8 tg128 r0: 33.09 tok/s  41.6 W  sclk 2308  56C  wait 2s
+8b-q3ks-kv8 tg128 r1: 33.09 tok/s  41.6 W  sclk 2307  55C  wait 2s
+8b-q3ks-kv8 tg128 r2: 33.09 tok/s  41.6 W  sclk 2306  55C  wait 2s
+8b-q3ks-kv8 tg128 r3: 33.09 tok/s  41.6 W  sclk 2307  55C  wait 2s
+8b-q3ks-kv8 tg128 r4: 33.09 tok/s  41.6 W  sclk 2306  55C  wait 2s
+8b-q3ks-kv8 tg512 r0: 32.84 tok/s  41.8 W  sclk 2308  57C  wait 2s
+8b-q3ks-kv8 tg512 r1: 32.84 tok/s  41.8 W  sclk 2307  57C  wait 2s
+8b-q3ks-kv8 tg512 r2: 32.84 tok/s  41.6 W  sclk 2302  58C  wait 2s
+8b-q3ks-kv8 tg512 r3: 32.84 tok/s  41.8 W  sclk 2307  58C  wait 2s
+8b-q3ks-kv8 tg512 r4: 32.85 tok/s  41.8 W  sclk 2307  58C  wait 2s
+8b-q3ks                  pp2048   n=5 median   271.31 tok/s [271.25-271.36]  39.1 W  0.144 J/tok  VRAM 3894 MiB
+8b-q3ks                  pp512    n=5 median   285.75 tok/s [285.68-285.95]  38.5 W  0.135 J/tok  VRAM 3894 MiB
+8b-q3ks                  tg128    n=5 median    33.11 tok/s [33.11-33.13]  41.6 W  1.255 J/tok  VRAM 3773 MiB
+8b-q3ks                  tg512    n=5 median    32.84 tok/s [32.84-32.84]  41.8 W  1.273 J/tok  VRAM 3774 MiB
+8b-q3ks-fa1              pp2048   n=5 median   244.64 tok/s [244.53-244.67]  42.3 W  0.173 J/tok  VRAM 4028 MiB
+8b-q3ks-fa1              pp512    n=5 median   261.92 tok/s [261.65-262.31]  42.0 W  0.160 J/tok  VRAM 3804 MiB
+8b-q3ks-fa1              tg128    n=5 median    27.98 tok/s [27.96-28.00]  42.3 W  1.511 J/tok  VRAM 3512 MiB
+8b-q3ks-fa1              tg512    n=5 median    27.70 tok/s [27.65-27.72]  42.4 W  1.532 J/tok  VRAM 3795 MiB
+8b-q3ks-fa1-kvq8         pp2048   n=5 median   242.92 tok/s [242.75-242.97]  42.2 W  0.174 J/tok  VRAM 3896 MiB
+8b-q3ks-fa1-kvq8         pp512    n=5 median   260.61 tok/s [259.99-260.68]  42.0 W  0.161 J/tok  VRAM 3773 MiB
+8b-q3ks-fa1-kvq8         tg128    n=5 median    27.58 tok/s [27.57-27.59]  42.1 W  1.526 J/tok  VRAM 3498 MiB
+8b-q3ks-fa1-kvq8         tg512    n=5 median    27.34 tok/s [27.32-27.35]  42.4 W  1.552 J/tok  VRAM 3764 MiB
+8b-q3ks-kv8              pp2048   n=5 median   269.57 tok/s [269.49-269.60]  39.2 W  0.145 J/tok  VRAM 3742 MiB
+8b-q3ks-kv8              pp512    n=5 median   285.32 tok/s [285.23-285.41]  38.5 W  0.135 J/tok  VRAM 3742 MiB
+8b-q3ks-kv8              tg128    n=5 median    33.09 tok/s [33.09-33.09]  41.6 W  1.256 J/tok  VRAM 3621 MiB
+8b-q3ks-kv8              tg512    n=5 median    32.84 tok/s [32.84-32.85]  41.8 W  1.273 J/tok  VRAM 3622 MiB
++ python3 tools/bench.py summary results/raw/step4-8b
+8b-q3ks                  pp2048   n=5 median   271.31 tok/s [271.25-271.36]  39.1 W  0.144 J/tok  VRAM 3894 MiB
+8b-q3ks                  pp512    n=5 median   285.75 tok/s [285.68-285.95]  38.5 W  0.135 J/tok  VRAM 3894 MiB
+8b-q3ks                  tg128    n=5 median    33.11 tok/s [33.11-33.13]  41.6 W  1.255 J/tok  VRAM 3773 MiB
+8b-q3ks                  tg512    n=5 median    32.84 tok/s [32.84-32.84]  41.8 W  1.273 J/tok  VRAM 3774 MiB
+8b-q3ks-fa1              pp2048   n=5 median   244.64 tok/s [244.53-244.67]  42.3 W  0.173 J/tok  VRAM 4028 MiB
+8b-q3ks-fa1              pp512    n=5 median   261.92 tok/s [261.65-262.31]  42.0 W  0.160 J/tok  VRAM 3804 MiB
+8b-q3ks-fa1              tg128    n=5 median    27.98 tok/s [27.96-28.00]  42.3 W  1.511 J/tok  VRAM 3512 MiB
+8b-q3ks-fa1              tg512    n=5 median    27.70 tok/s [27.65-27.72]  42.4 W  1.532 J/tok  VRAM 3795 MiB
+8b-q3ks-fa1-kvq8         pp2048   n=5 median   242.92 tok/s [242.75-242.97]  42.2 W  0.174 J/tok  VRAM 3896 MiB
+8b-q3ks-fa1-kvq8         pp512    n=5 median   260.61 tok/s [259.99-260.68]  42.0 W  0.161 J/tok  VRAM 3773 MiB
+8b-q3ks-fa1-kvq8         tg128    n=5 median    27.58 tok/s [27.57-27.59]  42.1 W  1.526 J/tok  VRAM 3498 MiB
+8b-q3ks-fa1-kvq8         tg512    n=5 median    27.34 tok/s [27.32-27.35]  42.4 W  1.552 J/tok  VRAM 3764 MiB
+8b-q3ks-kv8              pp2048   n=5 median   269.57 tok/s [269.49-269.60]  39.2 W  0.145 J/tok  VRAM 3742 MiB
+8b-q3ks-kv8              pp512    n=5 median   285.32 tok/s [285.23-285.41]  38.5 W  0.135 J/tok  VRAM 3742 MiB
+8b-q3ks-kv8              tg128    n=5 median    33.09 tok/s [33.09-33.09]  41.6 W  1.256 J/tok  VRAM 3621 MiB
+8b-q3ks-kv8              tg512    n=5 median    32.84 tok/s [32.84-32.85]  41.8 W  1.273 J/tok  VRAM 3622 MiB
++ python3 tools/spec_bench.py --model /home/localai-admin/models/Qwen3-4B-Instruct-2507/Qwen3-4B-Instruct-2507-Q4_K_M.gguf --draft /mnt/ssd1tb/models/Qwen3-0.6B-unsloth/Qwen3-0.6B-Q6_K.gguf --session step4-spec
+{"engine": "ours", "config": "plain", "prompt": "code_edit", "rep": 0, "tok_s": 42.62, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "code_edit", "rep": 1, "tok_s": 42.66, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "code_edit", "rep": 2, "tok_s": 42.62, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "code_edit", "rep": 3, "tok_s": 42.58, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "code_edit", "rep": 4, "tok_s": 42.57, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "summarize", "rep": 0, "tok_s": 44.54, "n_gen": 510, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "summarize", "rep": 1, "tok_s": 44.48, "n_gen": 510, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "summarize", "rep": 2, "tok_s": 44.64, "n_gen": 510, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "summarize", "rep": 3, "tok_s": 44.55, "n_gen": 510, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "summarize", "rep": 4, "tok_s": 44.58, "n_gen": 510, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "story", "rep": 0, "tok_s": 45.17, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "story", "rep": 1, "tok_s": 45.26, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "story", "rep": 2, "tok_s": 45.22, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "story", "rep": 3, "tok_s": 45.33, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "plain", "prompt": "story", "rep": 4, "tok_s": 45.22, "n_gen": 512, "accepted": 0}
+{"engine": "ours", "config": "ngram", "prompt": "code_edit", "rep": 0, "tok_s": 179.33, "n_gen": 512, "accepted": 439}
+{"engine": "ours", "config": "ngram", "prompt": "code_edit", "rep": 1, "tok_s": 179.93, "n_gen": 512, "accepted": 439}
+{"engine": "ours", "config": "ngram", "prompt": "code_edit", "rep": 2, "tok_s": 182.33, "n_gen": 512, "accepted": 440}
+{"engine": "ours", "config": "ngram", "prompt": "code_edit", "rep": 3, "tok_s": 179.35, "n_gen": 512, "accepted": 439}
+{"engine": "ours", "config": "ngram", "prompt": "code_edit", "rep": 4, "tok_s": 182.06, "n_gen": 512, "accepted": 440}
+{"engine": "ours", "config": "ngram", "prompt": "summarize", "rep": 0, "tok_s": 81.64, "n_gen": 501, "accepted": 259}
+{"engine": "ours", "config": "ngram", "prompt": "summarize", "rep": 1, "tok_s": 82.0, "n_gen": 489, "accepted": 253}
+{"engine": "ours", "config": "ngram", "prompt": "summarize", "rep": 2, "tok_s": 81.21, "n_gen": 502, "accepted": 258}
+{"engine": "ours", "config": "ngram", "prompt": "summarize", "rep": 3, "tok_s": 80.32, "n_gen": 511, "accepted": 259}
+{"engine": "ours", "config": "ngram", "prompt": "summarize", "rep": 4, "tok_s": 79.76, "n_gen": 512, "accepted": 258}
+{"engine": "ours", "config": "ngram", "prompt": "story", "rep": 0, "tok_s": 46.04, "n_gen": 512, "accepted": 14}
+{"engine": "ours", "config": "ngram", "prompt": "story", "rep": 1, "tok_s": 45.48, "n_gen": 512, "accepted": 7}
+{"engine": "ours", "config": "ngram", "prompt": "story", "rep": 2, "tok_s": 45.65, "n_gen": 512, "accepted": 9}
+{"engine": "ours", "config": "ngram", "prompt": "story", "rep": 3, "tok_s": 45.75, "n_gen": 512, "accepted": 10}
+{"engine": "ours", "config": "ngram", "prompt": "story", "rep": 4, "tok_s": 45.61, "n_gen": 512, "accepted": 10}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 0, "tok_s": 41.29, "n_gen": 512, "accepted": 1}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 1, "tok_s": 41.27, "n_gen": 512, "accepted": 1}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 2, "tok_s": 41.3, "n_gen": 512, "accepted": 1}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 3, "tok_s": 41.3, "n_gen": 512, "accepted": 1}
+{"engine": "ours", "config": "draft", "prompt": "code_edit", "rep": 4, "tok_s": 41.34, "n_gen": 512, "accepted": 1}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 0, "tok_s": 44.18, "n_gen": 511, "accepted": 0}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 1, "tok_s": 44.22, "n_gen": 511, "accepted": 0}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 2, "tok_s": 44.18, "n_gen": 502, "accepted": 1}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 3, "tok_s": 44.17, "n_gen": 511, "accepted": 0}
+{"engine": "ours", "config": "draft", "prompt": "summarize", "rep": 4, "tok_s": 44.31, "n_gen": 511, "accepted": 0}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 0, "tok_s": 53.0, "n_gen": 512, "accepted": 181}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 1, "tok_s": 53.72, "n_gen": 512, "accepted": 185}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 2, "tok_s": 54.64, "n_gen": 512, "accepted": 197}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 3, "tok_s": 54.67, "n_gen": 512, "accepted": 197}
+{"engine": "ours", "config": "draft", "prompt": "story", "rep": 4, "tok_s": 53.06, "n_gen": 512, "accepted": 178}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 0, "tok_s": 157.82, "n_gen": 512, "accepted": 438}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 1, "tok_s": 157.73, "n_gen": 512, "accepted": 438}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 2, "tok_s": 157.79, "n_gen": 512, "accepted": 438}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 3, "tok_s": 157.79, "n_gen": 512, "accepted": 438}
+{"engine": "ours", "config": "ngram+draft", "prompt": "code_edit", "rep": 4, "tok_s": 157.75, "n_gen": 512, "accepted": 438}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 0, "tok_s": 80.78, "n_gen": 502, "accepted": 259}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 1, "tok_s": 80.8, "n_gen": 501, "accepted": 259}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 2, "tok_s": 81.71, "n_gen": 501, "accepted": 261}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 3, "tok_s": 81.78, "n_gen": 501, "accepted": 261}
+{"engine": "ours", "config": "ngram+draft", "prompt": "summarize", "rep": 4, "tok_s": 80.35, "n_gen": 511, "accepted": 262}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 0, "tok_s": 52.63, "n_gen": 512, "accepted": 167}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 1, "tok_s": 53.38, "n_gen": 512, "accepted": 179}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 2, "tok_s": 54.37, "n_gen": 512, "accepted": 191}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 3, "tok_s": 55.14, "n_gen": 512, "accepted": 200}
+{"engine": "ours", "config": "ngram+draft", "prompt": "story", "rep": 4, "tok_s": 53.47, "n_gen": 512, "accepted": 177}
+{"engine": "llamacpp", "config": "plain", "prompt": "code_edit", "rep": 0, "tok_s": 39.339000099617735, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "code_edit", "rep": 1, "tok_s": 39.33200856560321, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "code_edit", "rep": 2, "tok_s": 39.31495347717682, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "code_edit", "rep": 3, "tok_s": 39.33813094301198, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "code_edit", "rep": 4, "tok_s": 39.34502468303579, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "summarize", "rep": 0, "tok_s": 41.28726751571926, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "summarize", "rep": 1, "tok_s": 41.30863825871883, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "summarize", "rep": 2, "tok_s": 41.267981755837134, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "summarize", "rep": 3, "tok_s": 41.27077480751141, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "summarize", "rep": 4, "tok_s": 41.253985530588416, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "story", "rep": 0, "tok_s": 41.87770791421478, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "story", "rep": 1, "tok_s": 41.8950259863942, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "story", "rep": 2, "tok_s": 41.732542424069436, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "story", "rep": 3, "tok_s": 41.81147606374819, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "plain", "prompt": "story", "rep": 4, "tok_s": 41.786919909030445, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "code_edit", "rep": 0, "tok_s": 189.39590489731108, "n_gen": 512, "accepted": 476}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "code_edit", "rep": 1, "tok_s": 194.12939046790504, "n_gen": 512, "accepted": 476}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "code_edit", "rep": 2, "tok_s": 194.18457110480384, "n_gen": 512, "accepted": 476}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "code_edit", "rep": 3, "tok_s": 194.20058526203775, "n_gen": 512, "accepted": 476}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "code_edit", "rep": 4, "tok_s": 194.21608534865777, "n_gen": 512, "accepted": 476}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "summarize", "rep": 0, "tok_s": 51.31920545794844, "n_gen": 511, "accepted": 152}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "summarize", "rep": 1, "tok_s": 51.5711609214371, "n_gen": 511, "accepted": 152}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "summarize", "rep": 2, "tok_s": 51.56843890201693, "n_gen": 511, "accepted": 152}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "summarize", "rep": 3, "tok_s": 51.57156768464897, "n_gen": 511, "accepted": 152}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "summarize", "rep": 4, "tok_s": 51.57378935080128, "n_gen": 511, "accepted": 152}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "story", "rep": 0, "tok_s": 41.70037651114902, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "story", "rep": 1, "tok_s": 41.68938438974859, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "story", "rep": 2, "tok_s": 41.707275487328296, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "story", "rep": 3, "tok_s": 41.695987132504136, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-simple", "prompt": "story", "rep": 4, "tok_s": 41.698947309667155, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "code_edit", "rep": 0, "tok_s": 144.05188348542413, "n_gen": 512, "accepted": 455}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "code_edit", "rep": 1, "tok_s": 200.85538451621167, "n_gen": 512, "accepted": 502}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "code_edit", "rep": 2, "tok_s": 205.6783319688528, "n_gen": 512, "accepted": 502}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "code_edit", "rep": 3, "tok_s": 205.6931517061462, "n_gen": 512, "accepted": 502}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "code_edit", "rep": 4, "tok_s": 205.68959146263413, "n_gen": 512, "accepted": 502}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "summarize", "rep": 0, "tok_s": 42.24327471889251, "n_gen": 502, "accepted": 72}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "summarize", "rep": 1, "tok_s": 143.3208061394047, "n_gen": 501, "accepted": 462}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "summarize", "rep": 2, "tok_s": 143.35063766664152, "n_gen": 501, "accepted": 462}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "summarize", "rep": 3, "tok_s": 143.34743203109838, "n_gen": 501, "accepted": 462}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "summarize", "rep": 4, "tok_s": 143.30182890392157, "n_gen": 501, "accepted": 462}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "story", "rep": 0, "tok_s": 41.699277378452116, "n_gen": 512, "accepted": 0}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "story", "rep": 1, "tok_s": 59.83847592924118, "n_gen": 512, "accepted": 199}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "story", "rep": 2, "tok_s": 60.03436879500448, "n_gen": 512, "accepted": 200}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "story", "rep": 3, "tok_s": 67.39369205593229, "n_gen": 512, "accepted": 239}
+{"engine": "llamacpp", "config": "ngram-mod", "prompt": "story", "rep": 4, "tok_s": 83.6774863348606, "n_gen": 512, "accepted": 321}
+{"engine": "llamacpp", "config": "draft", "prompt": "code_edit", "rep": 0, "tok_s": 54.39692124070967, "n_gen": 512, "accepted": 382}
+{"engine": "llamacpp", "config": "draft", "prompt": "code_edit", "rep": 1, "tok_s": 54.40863826038867, "n_gen": 512, "accepted": 382}
+{"engine": "llamacpp", "config": "draft", "prompt": "code_edit", "rep": 2, "tok_s": 54.396979147327876, "n_gen": 512, "accepted": 382}
+{"engine": "llamacpp", "config": "draft", "prompt": "code_edit", "rep": 3, "tok_s": 54.39572839180253, "n_gen": 512, "accepted": 382}
+{"engine": "llamacpp", "config": "draft", "prompt": "code_edit", "rep": 4, "tok_s": 54.399654567516365, "n_gen": 512, "accepted": 382}
+{"engine": "llamacpp", "config": "draft", "prompt": "summarize", "rep": 0, "tok_s": 45.04766150485805, "n_gen": 502, "accepted": 334}
+{"engine": "llamacpp", "config": "draft", "prompt": "summarize", "rep": 1, "tok_s": 45.0757691289283, "n_gen": 502, "accepted": 334}
+{"engine": "llamacpp", "config": "draft", "prompt": "summarize", "rep": 2, "tok_s": 45.063111292123104, "n_gen": 502, "accepted": 334}
+{"engine": "llamacpp", "config": "draft", "prompt": "summarize", "rep": 3, "tok_s": 45.04391512000158, "n_gen": 502, "accepted": 334}
+{"engine": "llamacpp", "config": "draft", "prompt": "summarize", "rep": 4, "tok_s": 45.05946770468331, "n_gen": 502, "accepted": 334}
+{"engine": "llamacpp", "config": "draft", "prompt": "story", "rep": 0, "tok_s": 28.853603422635892, "n_gen": 512, "accepted": 237}
+{"engine": "llamacpp", "config": "draft", "prompt": "story", "rep": 1, "tok_s": 28.82845882269313, "n_gen": 512, "accepted": 237}
+{"engine": "llamacpp", "config": "draft", "prompt": "story", "rep": 2, "tok_s": 28.84116481958102, "n_gen": 512, "accepted": 237}
+{"engine": "llamacpp", "config": "draft", "prompt": "story", "rep": 3, "tok_s": 28.85145301507, "n_gen": 512, "accepted": 237}
+{"engine": "llamacpp", "config": "draft", "prompt": "story", "rep": 4, "tok_s": 28.837377394588664, "n_gen": 512, "accepted": 237}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "code_edit", "rep": 0, "tok_s": 42.57726252531827, "n_gen": 512, "accepted": 450}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "code_edit", "rep": 1, "tok_s": 42.53884125028897, "n_gen": 512, "accepted": 450}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "code_edit", "rep": 2, "tok_s": 42.561552458862515, "n_gen": 512, "accepted": 450}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "code_edit", "rep": 3, "tok_s": 42.57738669165874, "n_gen": 512, "accepted": 450}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "code_edit", "rep": 4, "tok_s": 42.58296782952613, "n_gen": 512, "accepted": 450}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "summarize", "rep": 0, "tok_s": 24.48792618156199, "n_gen": 502, "accepted": 389}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "summarize", "rep": 1, "tok_s": 24.487044080931586, "n_gen": 502, "accepted": 389}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "summarize", "rep": 2, "tok_s": 24.463330200464537, "n_gen": 502, "accepted": 389}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "summarize", "rep": 3, "tok_s": 24.480623537606462, "n_gen": 502, "accepted": 389}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "summarize", "rep": 4, "tok_s": 24.463399482821274, "n_gen": 502, "accepted": 389}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "story", "rep": 0, "tok_s": 12.25737444784546, "n_gen": 512, "accepted": 276}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "story", "rep": 1, "tok_s": 12.278600434662454, "n_gen": 512, "accepted": 276}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "story", "rep": 2, "tok_s": 12.273422650224411, "n_gen": 512, "accepted": 276}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "story", "rep": 3, "tok_s": 12.283658275357551, "n_gen": 512, "accepted": 276}
+{"engine": "llamacpp", "config": "draft-n8", "prompt": "story", "rep": 4, "tok_s": 12.279649086558717, "n_gen": 512, "accepted": 276}
+ours      plain        code_edit    42.62 (42.57-42.66)  n 512
+ours      plain        summarize    44.55 (44.48-44.64)  n 510
+ours      plain        story        45.22 (45.17-45.33)  n 512
+ours      ngram        code_edit   179.93 (179.33-182.33)  n 512
+ours      ngram        summarize    81.21 (79.76-82.00)  n 502
+ours      ngram        story        45.65 (45.48-46.04)  n 512
+ours      draft        code_edit    41.30 (41.27-41.34)  n 512
+ours      draft        summarize    44.18 (44.17-44.31)  n 511
+ours      draft        story        53.72 (53.00-54.67)  n 512
+ours      ngram+draft  code_edit   157.79 (157.73-157.82)  n 512
+ours      ngram+draft  summarize    80.80 (80.35-81.78)  n 501
+ours      ngram+draft  story        53.47 (52.63-55.14)  n 512
+llamacpp  plain        code_edit    39.34 (39.31-39.35)  n 512
+llamacpp  plain        summarize    41.27 (41.25-41.31)  n 512
+llamacpp  plain        story        41.81 (41.73-41.90)  n 512
+llamacpp  ngram-simple code_edit   194.18 (189.40-194.22)  n 512
+llamacpp  ngram-simple summarize    51.57 (51.32-51.57)  n 511
+llamacpp  ngram-simple story        41.70 (41.69-41.71)  n 512
+llamacpp  ngram-mod    code_edit   205.68 (144.05-205.69)  n 512
+llamacpp  ngram-mod    summarize   143.32 (42.24-143.35)  n 501
+llamacpp  ngram-mod    story        60.03 (41.70-83.68)  n 512
+llamacpp  draft        code_edit    54.40 (54.40-54.41)  n 512
+llamacpp  draft        summarize    45.06 (45.04-45.08)  n 502
+llamacpp  draft        story        28.84 (28.83-28.85)  n 512
+llamacpp  draft-n8     code_edit    42.58 (42.54-42.58)  n 512
+llamacpp  draft-n8     summarize    24.48 (24.46-24.49)  n 502
+llamacpp  draft-n8     story        12.28 (12.26-12.28)  n 512

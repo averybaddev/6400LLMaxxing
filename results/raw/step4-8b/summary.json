@@ -1,0 +1,178 @@
+[
+ {
+  "tag": "8b-q3ks",
+  "workload": "pp2048",
+  "n": 5,
+  "median_tok_s": 271.31,
+  "min": 271.25,
+  "max": 271.36,
+  "power_w": 39.11409395973154,
+  "j_per_tok": 0.14418347817653918,
+  "vram_peak_mib": 3894
+ },
+ {
+  "tag": "8b-q3ks",
+  "workload": "pp512",
+  "n": 5,
+  "median_tok_s": 285.75,
+  "min": 285.68,
+  "max": 285.95,
+  "power_w": 38.457142857142856,
+  "j_per_tok": 0.13461615393847262,
+  "vram_peak_mib": 3894
+ },
+ {
+  "tag": "8b-q3ks",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 33.11,
+  "min": 33.11,
+  "max": 33.13,
+  "power_w": 41.56818181818182,
+  "j_per_tok": 1.2550779534475187,
+  "vram_peak_mib": 3773
+ },
+ {
+  "tag": "8b-q3ks",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 32.84,
+  "min": 32.84,
+  "max": 32.84,
+  "power_w": 41.80246913580247,
+  "j_per_tok": 1.2729131892753491,
+  "vram_peak_mib": 3774
+ },
+ {
+  "tag": "8b-q3ks-fa1",
+  "workload": "pp2048",
+  "n": 5,
+  "median_tok_s": 244.644663,
+  "min": 244.526522,
+  "max": 244.669588,
+  "power_w": 42.28915662650602,
+  "j_per_tok": 0.17288696848105664,
+  "vram_peak_mib": 4028
+ },
+ {
+  "tag": "8b-q3ks-fa1",
+  "workload": "pp512",
+  "n": 5,
+  "median_tok_s": 261.919989,
+  "min": 261.647563,
+  "max": 262.31274,
+  "power_w": 42.0,
+  "j_per_tok": 0.1604124463711592,
+  "vram_peak_mib": 3804
+ },
+ {
+  "tag": "8b-q3ks-fa1",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 27.983193,
+  "min": 27.956897,
+  "max": 27.995035,
+  "power_w": 42.28260869565217,
+  "j_per_tok": 1.5105471108080886,
+  "vram_peak_mib": 3512
+ },
+ {
+  "tag": "8b-q3ks-fa1",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 27.695312,
+  "min": 27.651577,
+  "max": 27.71906,
+  "power_w": 42.43783783783784,
+  "j_per_tok": 1.5319208906917903,
+  "vram_peak_mib": 3795
+ },
+ {
+  "tag": "8b-q3ks-fa1-kvq8",
+  "workload": "pp2048",
+  "n": 5,
+  "median_tok_s": 242.920837,
+  "min": 242.75413,
+  "max": 242.965863,
+  "power_w": 42.160714285714285,
+  "j_per_tok": 0.1735641741888135,
+  "vram_peak_mib": 3896
+ },
+ {
+  "tag": "8b-q3ks-fa1-kvq8",
+  "workload": "pp512",
+  "n": 5,
+  "median_tok_s": 260.608986,
+  "min": 259.994567,
+  "max": 260.678169,
+  "power_w": 41.97435897435897,
+  "j_per_tok": 0.1610531418462321,
+  "vram_peak_mib": 3773
+ },
+ {
+  "tag": "8b-q3ks-fa1-kvq8",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 27.582904,
+  "min": 27.572084,
+  "max": 27.589607,
+  "power_w": 42.08510638297872,
+  "j_per_tok": 1.525661532490372,
+  "vram_peak_mib": 3498
+ },
+ {
+  "tag": "8b-q3ks-fa1-kvq8",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 27.336751,
+  "min": 27.323935,
+  "max": 27.353628,
+  "power_w": 42.42780748663102,
+  "j_per_tok": 1.5520167706374957,
+  "vram_peak_mib": 3764
+ },
+ {
+  "tag": "8b-q3ks-kv8",
+  "workload": "pp2048",
+  "n": 5,
+  "median_tok_s": 269.57,
+  "min": 269.49,
+  "max": 269.6,
+  "power_w": 39.193333333333335,
+  "j_per_tok": 0.14537586547972303,
+  "vram_peak_mib": 3742
+ },
+ {
+  "tag": "8b-q3ks-kv8",
+  "workload": "pp512",
+  "n": 5,
+  "median_tok_s": 285.32,
+  "min": 285.23,
+  "max": 285.41,
+  "power_w": 38.48571428571429,
+  "j_per_tok": 0.13488614287717052,
+  "vram_peak_mib": 3742
+ },
+ {
+  "tag": "8b-q3ks-kv8",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 33.09,
+  "min": 33.09,
+  "max": 33.09,
+  "power_w": 41.56818181818182,
+  "j_per_tok": 1.2562158301052226,
+  "vram_peak_mib": 3621
+ },
+ {
+  "tag": "8b-q3ks-kv8",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 32.84,
+  "min": 32.84,
+  "max": 32.85,
+  "power_w": 41.80864197530864,
+  "j_per_tok": 1.2727136065542963,
+  "vram_peak_mib": 3622
+ }
+]

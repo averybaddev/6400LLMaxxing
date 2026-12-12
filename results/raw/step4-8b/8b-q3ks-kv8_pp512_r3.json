@@ -1,0 +1,38 @@
+{
+ "engine": "ours-vulkan",
+ "tag": "8b-q3ks-kv8",
+ "model": "Qwen3-8B-Q3_K_S.gguf",
+ "model_sha256": null,
+ "workload": "pp512",
+ "rep": 3,
+ "extra_args": [],
+ "cooldown_s": 2.0,
+ "start_gpu": {
+  "t": 1797090315.7195373,
+  "power_w": 10.0,
+  "edge_c": 52.0,
+  "junction_c": 53.0,
+  "sclk_mhz": 0,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ },
+ "tok_s": 285.38,
+ "seconds": 1.7941,
+ "tokens": 512,
+ "process_wall_s": 6.313353538513184,
+ "engine_info": {
+  "build_commit": "848ed6e",
+  "dirty": true
+ },
+ "telemetry": {
+  "power_w_mean": 38.457142857142856,
+  "sclk_mhz_mean": 2304.457142857143,
+  "sclk_mhz_min": 2296,
+  "edge_c_max": 56.0,
+  "junction_c_max": 71.0,
+  "vram_used_mib_peak": 3742,
+  "n_busy_samples": 35
+ },
+ "energy_j_per_tok": 0.13475766646976964
+}

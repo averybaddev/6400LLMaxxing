@@ -770,7 +770,7 @@ struct Generator {
     d.assign(1, d1);
     if (k > 1) { dm->feed(d1, pos + 1); if (k > 2) dm->steps(k - 2); for (uint32_t i = 2; i <= k; i++) d.push_back(dm->state[2 + pos + i]); }
     dpos = pos + k;  // it has now seen h[..pos] and d1..d(k-1)
-    ema(dcost, (now() - t0) / k, 0.2);
+    if (m <= Engine::VMAX) ema(dcost, (now() - t0) / k, 0.2);  // a long catch-up is a one-off, not a per-token cost
   }
   // One pass per draft length before the first generation (KV rows written past the history are rewritten before use).
   void calibrate(int32_t tok, uint32_t pos) {
@@ -787,8 +787,9 @@ struct Generator {
     if (!np || np + n + Engine::VMAX > e.maxctx) die("prompt empty or longer than the context");
     uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;  // reuse the KV cache for the common prefix
     st.cached = c; h.assign(prompt.begin(), prompt.end());
-    double tp = now(); e.prefill(h.data() + c, np - c, c); st.prefill_s = now() - tp;
-    if (dm) dpos = std::min(dpos, c);
+    double tp = now(); e.prefill(h.data() + c, np - c, c);
+    if (dm) { uint32_t dc = std::min(dpos, c); dm->prefill(h.data() + dc, np - dc, dc, false); dpos = np; }  // draft KV joins the prompt (counted as prefill)
+    st.prefill_s = now() - tp;
     int32_t tok = e.state[0]; uint32_t pos = np;
     if (spec && !cost[1]) calibrate(tok, pos);
     std::vector<int32_t> d, in;
@@ -810,6 +811,7 @@ struct Generator {
       const uint32_t* o = e.verify(in.data(), in.size(), pos);
       ema(cost[in.size()], now() - ts, 0.2);
       uint32_t a = 0; while (a < d.size() && o[a] == (uint32_t)d[a]) a++;
+      if (getenv("OURS_SPECDBG")) { fprintf(stderr, "pos %u src %d dpos %u:", pos, src, dpos); for (size_t i = 0; i < d.size(); i++) fprintf(stderr, " %d/%u", d[i], o[i]); fprintf(stderr, " -> %u\n", a); }
       // each draft token tried is one Bernoulli trial: accepted ones succeed, the first rejected one fails
       for (uint32_t i = 0; i < std::min<uint32_t>(a + 1, d.size()); i++) alpha[src] += ((i < a ? 1.0 : 0.0) - alpha[src]) * 0.1;
       st.vsteps++; st.drafted += d.size(); st.accepted += a;
@@ -829,8 +831,9 @@ struct Generator {
     if (!np || np + n + Engine::VMAX > e.maxctx) die("prompt empty or longer than the context");
     uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;
     st.cached = c; h.assign(prompt.begin(), prompt.end());
-    double tp = now(); e.prefill(h.data() + c, np - c, c); st.prefill_s = now() - tp;
-    if (dm) dpos = std::min(dpos, c);
+    double tp = now(); e.prefill(h.data() + c, np - c, c);
+    if (dm) { uint32_t dc = std::min(dpos, c); dm->prefill(h.data() + dc, np - dc, dc, false); dpos = np; }  // draft KV joins the prompt (counted as prefill)
+    st.prefill_s = now() - tp;
     std::mt19937_64 rng(seed); std::vector<std::pair<float, int32_t>> cand;
     auto sample = [&](const float* lo) {
       cand.clear(); float mx = -1e30f;

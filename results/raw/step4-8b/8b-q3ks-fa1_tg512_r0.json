@@ -1,0 +1,51 @@
+{
+ "engine": "llamacpp-vulkan",
+ "tag": "8b-q3ks-fa1",
+ "model": "Qwen3-8B-Q3_K_S.gguf",
+ "model_sha256": null,
+ "workload": "tg512",
+ "rep": 0,
+ "extra_args": [
+  "-fa",
+  "1",
+  "-ub",
+  "512"
+ ],
+ "cooldown_s": 2.0,
+ "start_gpu": {
+  "t": 1797089570.035906,
+  "power_w": 10.0,
+  "edge_c": 51.0,
+  "junction_c": 53.0,
+  "sclk_mhz": 0,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ },
+ "tok_s": 27.71906,
+ "seconds": 18.471044554,
+ "tokens": 512,
+ "process_wall_s": 21.32112216949463,
+ "engine_info": {
+  "build_commit": "cc063c9",
+  "build_number": 1,
+  "backends": "Vulkan",
+  "n_batch": 2048,
+  "n_ubatch": 512,
+  "type_k": "f16",
+  "type_v": "f16",
+  "flash_attn": 1,
+  "model_type": "qwen3 8B Q3_K - Small",
+  "model_size": 3763654656
+ },
+ "telemetry": {
+  "power_w_mean": 42.44864864864865,
+  "sclk_mhz_mean": 2172.2702702702704,
+  "sclk_mhz_min": 1531,
+  "edge_c_max": 58.0,
+  "junction_c_max": 69.0,
+  "vram_used_mib_peak": 3795,
+  "n_busy_samples": 185
+ },
+ "energy_j_per_tok": 1.5313884615368867
+}

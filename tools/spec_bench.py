@@ -62,6 +62,7 @@ def main():
     ap.add_argument("--model", required=True); ap.add_argument("--draft", required=True); ap.add_argument("--session", required=True)
     ap.add_argument("--prompts", default="code_edit,summarize,story"); ap.add_argument("--n", type=int, default=512)
     ap.add_argument("--reps", type=int, default=5); ap.add_argument("--engines", default="ours,llamacpp")
+    ap.add_argument("--configs", help="only these config names (comma-separated)")
     a = ap.parse_args()
     out = ROOT / "results/raw" / a.session; out.mkdir(parents=True, exist_ok=True)
     state = system_state(); (out / "system.json").write_text(json.dumps(state, indent=1))
@@ -70,6 +71,7 @@ def main():
     rows = {}
     if "ours" in a.engines:
         for cname, cfg in ours_configs(a.draft).items():
+            if a.configs and cname not in a.configs.split(","): continue
             for pr in prompts:
                 for rep in range(a.reps):
                     w = cooldown(start_c)
@@ -79,12 +81,15 @@ def main():
                     print(json.dumps({k: r[k] for k in ("engine", "config", "prompt", "rep", "tok_s", "n_gen", "accepted")}), flush=True)
     if "llamacpp" in a.engines:
         for cname, extra in llama_configs(a.draft).items():
-            srv = Server(a, extra)
-            try:
-                for pr in prompts:
-                    toks = [int(x) for x in (ROOT / f"tools/prompts/{pr}.tok").read_text().split()]
-                    srv.gen(toks, 32)  # warm-up
-                    for rep in range(a.reps):
+            if a.configs and cname not in a.configs.split(","): continue
+            for pr in prompts:
+                toks = [int(x) for x in (ROOT / f"tools/prompts/{pr}.tok").read_text().split()]
+                for rep in range(a.reps):
+                    # a fresh server per repetition: ngram-mod / ngram-cache learn from earlier requests, and repeating the
+                    # same prompt would let them replay the previous answer
+                    srv = Server(a, extra)
+                    try:
+                        srv.gen(toks[:16], 8)  # warm-up (an unrelated short request)
                         w = cooldown(start_c)
                         s = Sampler(); s.start(); j = srv.gen(toks, a.n); s.stop.set(); s.join()
                         t = j["timings"]
@@ -94,8 +99,8 @@ def main():
                         (out / f"llamacpp-{cname}-{pr}-r{rep}.json").write_text(json.dumps(r, indent=1))
                         rows.setdefault(("llamacpp", cname, pr), []).append(r)
                         print(json.dumps({k: r[k] for k in ("engine", "config", "prompt", "rep", "tok_s", "n_gen", "accepted")}), flush=True)
-            finally:
-                srv.close()
+                    finally:
+                        srv.close()
     summary = []
     for (eng, cname, pr), rs in rows.items():
         ts = sorted(r["tok_s"] for r in rs)
