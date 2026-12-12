@@ -1,7 +1,7 @@
 #version 460
 #include "common.glsl"
 layout(constant_id = 0) const uint D = 2560;
-layout(constant_id = 1) const uint T = 1;  // token_embd type: 0 Q4_K, 1 Q6_K, 2 Q1_0, 3 Q2_0 (repacked like the matvec kernels)
+layout(constant_id = 1) const uint T = 1;  // token_embd type: 0 Q4_K, 1 Q6_K, 2 Q1_0, 3 Q2_0, 4 Q3_K (repacked like the matvec kernels)
 layout(local_size_x = 256) in;
 // Dequantizes row `token` of token_embd into x. Q6_K: a0/a1/a2 = q/scales/d. Q4_K: a0/a1 = qs/headers. Q1_0/Q2_0: a0/a1 = bits/d. a3 = x.
 uint byte_at(uvec4 h, uint k) { return (h[1 + (k >> 2)] >> (8 * (k & 3))) & 0xFFu; }
@@ -18,6 +18,14 @@ void main() {
     if (T == 2) { uint blk = row * (D / 128) + e / 128, y = e % 128; X.v[e] = float(F16(pc.a1).v[blk]) * (((Q.v[blk][y / 32] >> (y % 32)) & 1u) != 0u ? 1.0 : -1.0); continue; }
     if (T == 3) { uint blk = row * (D / 64) + e / 64, y = e % 64, r = y % 16; X.v[e] = float(F16(pc.a1).v[blk]) * (float((Q.v[blk][y / 16] >> (8 * (r % 4) + 2 * (r / 4))) & 3u) - 1.0); continue; }
     uint b = e >> 8, y = e & 255, blk = row * (D / 256) + b;
+    if (T == 4) {  // Q3_K: position y = 128n + 32j + 16u + l
+      uint n = y >> 7, j = (y >> 5) & 3u, u = (y >> 4) & 1u, l = y & 15u, qi = (blk * 2 + u) * 3;
+      uint hb = (Q.v[qi][l >> 2] >> (8 * (l & 3) + 4 * n + j)) & 1u, q2 = (Q.v[qi + 1 + n][l >> 2] >> (8 * (l & 3) + 2 * j)) & 3u;
+      uvec4 h = S.v[blk]; uint s = 8 * n + 2 * j + u;
+      uint lo = (byte_at(h, s & 7u) >> (4 * (s >> 3))) & 0xFu, hi = (byte_at(h, 8 + (s & 3u)) >> (2 * (s >> 2))) & 3u;
+      X.v[e] = unpackHalf2x16(h.x).x * float(int(lo | (hi << 4)) - 32) * (float(q2 | (hb << 2)) - 4.0);
+      continue;
+    }
     if (T == 1) {
       uint n = y >> 7, rem = y & 127, g = rem >> 5, l = rem & 31, lh = l >> 4, t = l & 15;
       uint qi = (blk * 4 + 2 * n + lh) * 3;

@@ -1,5 +1,6 @@
 #version 460
 #include "common.glsl"
+#include "kv.glsl"
 // Prefill attention, causal, flash-style. Workgroup = one wave = (KV head, 4 consecutive queries): its R = 4 * G rows
 // (query, head) share every K/V read. Keys go in chunks of 64, one key per lane:
 //   scores: lane = key, 16 dot products against the rows' q (q in LDS, read as broadcasts);
@@ -25,7 +26,6 @@ void main() {
     else qh[r][(i % 32) / 2].zw = uvec2(packHalf2x16(qv.xy), packHalf2x16(qv.zw));
   }
   barrier();
-  U4 Kc = U4(pc.a1); U32 Vc = U32(pc.a2);
   uint nk = p0 + min(t0 + QB, T);  // keys this workgroup needs: 0 .. pos(last query)
   float m[R], l[R]; vec2 o[R];
   for (uint r = 0; r < R; r++) { m[r] = -1e30; l[r] = 0.0; o[r] = vec2(0); }
@@ -33,10 +33,10 @@ void main() {
     uint key = c0 + lane;
     float s[R];
     for (uint r = 0; r < R; r++) s[r] = 0.0;
-    uint kr = (kvh * pc.u0 + min(key, nk - 1u)) * 16;
+    uint krow = kvh * pc.u0 + min(key, nk - 1u), NKVH = NH / G;
     if (H16) for (uint sl = 0; sl < 4; sl++) {  // 32 dims at a time
       uvec4 kw[4];
-      for (uint u = 0; u < 4; u++) kw[u] = Kc.v[kr + 4 * sl + u];
+      for (uint u = 0; u < 4; u++) kw[u] = kload(pc.a1, pc.u0, NKVH, krow, 4 * sl + u);
       for (uint r = 0; r < R; r++) {
         f16vec2 acc = f16vec2(0.0);
         for (uint u = 0; u < 4; u++) {
@@ -50,7 +50,7 @@ void main() {
     else for (uint sl = 0; sl < 4; sl++) {  // 32 dims at a time
       vec4 k[8];
       for (uint u = 0; u < 4; u++) {
-        uvec4 w = Kc.v[kr + 4 * sl + u];
+        uvec4 w = kload(pc.a1, pc.u0, NKVH, krow, 4 * sl + u);
         k[2 * u] = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y)); k[2 * u + 1] = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
       }
       for (uint r = 0; r < R; r++) for (uint u = 0; u < 8; u++) s[r] += dot(k[u], qs[r][8 * sl + u]);
@@ -70,7 +70,7 @@ void main() {
       for (uint r = 0; r < R; r++) oh[r] = f16vec2(0.0);
       for (uint k4 = 0; k4 < cnt; k4 += 4) {
         f16vec2 v[4];
-        for (uint j = 0; j < 4; j++) v[j] = unpackFloat2x16(Vc.v[(kvh * pc.u0 + min(c0 + k4 + j, nk - 1u)) * 64 + lane]);
+        for (uint j = 0; j < 4; j++) v[j] = unpackFloat2x16(vload(pc.a2, pc.u0, NH / G, kvh * pc.u0 + min(c0 + k4 + j, nk - 1u), lane));
         for (uint r = 0; r < R; r++) {
           f16vec4 pp = f16vec4(ps[r][k4 / 4]);
           oh[r] = fma(f16vec2(pp.x), v[0], oh[r]); oh[r] = fma(f16vec2(pp.y), v[1], oh[r]);
@@ -80,7 +80,7 @@ void main() {
       for (uint r = 0; r < R; r++) o[r] += vec2(oh[r]);
     } else for (uint k4 = 0; k4 < cnt; k4 += 4) {
       vec2 v[4];
-      for (uint j = 0; j < 4; j++) v[j] = unpackHalf2x16(Vc.v[(kvh * pc.u0 + min(c0 + k4 + j, nk - 1u)) * 64 + lane]);
+      for (uint j = 0; j < 4; j++) v[j] = unpackHalf2x16(vload(pc.a2, pc.u0, NH / G, kvh * pc.u0 + min(c0 + k4 + j, nk - 1u), lane));
       for (uint r = 0; r < R; r++) { vec4 pp = ps[r][k4 / 4]; o[r] += pp.x * v[0] + pp.y * v[1] + pp.z * v[2] + pp.w * v[3]; }
     }
     subgroupMemoryBarrierShared(); subgroupBarrier();

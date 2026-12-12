@@ -8,7 +8,7 @@ layout(constant_id = 1) const uint K = 2560;
 #endif
 layout(constant_id = 3) const uint NR = 2;
 layout(constant_id = 4) const bool IN_NORM = false;
-layout(constant_id = 5) const bool DUAL = false;  // unused for Q6_K
+layout(constant_id = 5) const bool DUAL = false;  // second matrix (up) at byte offset u1 from every stream of the first
 layout(constant_id = 6) const bool OUT_ADD = false;
 layout(constant_id = 8) const uint RB = 1;  // row blocks per workgroup, done in a loop: the LDS input is loaded once for all
 layout(constant_id = 7) const uint KS = 1;  // K split across workgroups: >1 writes partial sums [KS][rows] to a6 (see add_partials)
@@ -70,17 +70,23 @@ void main() {
   for (uint rbi = 0; rbi < RB; rbi++) {
     uint row0 = ((rb * RB + rbi) * (WG / TPR) + tid / TPR) * NR;
     U4 Q = U4(pc.a0), S = U4(pc.a1); F16 D = F16(pc.a2);
-    float acc[NR * NC];
-    for (uint r = 0; r < NR * NC; r++) acc[r] = 0.0;
+    U4 Q2 = U4(pc.a0 + pc.u1), S2 = U4(pc.a1 + pc.u1); F16 D2 = F16(pc.a2 + pc.u1);
+    float acc[NR * NC], acc2[NR * NC];
+    for (uint r = 0; r < NR * NC; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
     for (uint c = lane; c < CH; c += TPR) {
       uint lb = c >> 2, b = B0 + lb, uu = c & 3, n = uu >> 1, lh = uu & 1, x4 = (lb * 256 + 128 * n + 16 * lh) / 4;
       for (uint r = 0; r < NR; r++) {
         uint blk = min(row0 + r, pc.u0 - 1u) * NB + b, qi = (blk * 4 + uu) * 3;
 #ifdef Q8
         W6 w = dec6(Q.v[qi], Q.v[qi + 1], Q.v[qi + 2], S.v[blk], float(D.v[blk]), n, lh);
-        for (uint col = 0; col < NC; col++) acc[r * NC + col] += apply6(w, x4, col);
+        W6 w2; if (DUAL) w2 = dec6(Q2.v[qi], Q2.v[qi + 1], Q2.v[qi + 2], S2.v[blk], float(D2.v[blk]), n, lh);
+        for (uint col = 0; col < NC; col++) {
+          acc[r * NC + col] += apply6(w, x4, col);
+          if (DUAL) acc2[r * NC + col] += apply6(w2, x4, col);
+        }
 #else
         acc[r] += unit(Q.v[qi], Q.v[qi + 1], Q.v[qi + 2], S.v[blk], float(D.v[blk]), n, lh, x4);
+        if (DUAL) acc2[r] += unit(Q2.v[qi], Q2.v[qi + 1], Q2.v[qi + 2], S2.v[blk], float(D2.v[blk]), n, lh, x4);
 #endif
       }
     }
@@ -88,6 +94,7 @@ void main() {
     for (uint r = 0; r < NR; r++) {
       for (uint col = 0; col < NC; col++) {  // column col: output row col * rows; partials [KS][NC][rows]
         float v = subgroupClusteredAdd(acc[r * NC + col], TPR);
+        if (DUAL) v = v / (1.0 + exp(-v)) * subgroupClusteredAdd(acc2[r * NC + col], TPR);
         uint row = row0 + r, o = col * pc.u0 + row;
         if (lane == 0 && row < pc.u0) {
           if (KS > 1) O.v[slice * NC * pc.u0 + o] = v;

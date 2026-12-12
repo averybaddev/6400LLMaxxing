@@ -1,5 +1,6 @@
 #version 460
 #include "common.glsl"
+#include "kv.glsl"
 layout(local_size_x = 128) in;
 // Workgroup h: [0, NH) query heads and [NH, NH+NKV) key heads get optional per-head RMSNorm, then RoPE;
 // [NH+NKV, NH+2*NKV) copy value heads into the cache. Head dim 128.
@@ -10,7 +11,7 @@ shared float t[128];
 shared float red[2];
 void main() {
   uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, tr = gl_WorkGroupID.y, pos = U32(pc.a7).v[1] + tr, NH = pc.u1, NKV = pc.u2;
-  if (h >= NH + NKV) { uint kv = h - NH - NKV; F16(pc.a6).v[(kv * pc.u0 + pos) * 128 + d] = float16_t(F32(pc.a2).v[(tr * NKV + kv) * 128 + d]); return; }
+  if (h >= NH + NKV) { uint kv = h - NH - NKV; kvstore(pc.a6, pc.u0, NKV, kv * pc.u0 + pos, d, F32(pc.a2).v[(tr * NKV + kv) * 128 + d]); return; }
   bool isq = h < NH;
   F32 src = F32(isq ? pc.a0 : pc.a1); uint idx = (isq ? tr * NH + h : tr * NKV + h - NH) * 128 + d;
   float x = src.v[idx];
@@ -30,5 +31,5 @@ void main() {
   float c = cos(ang) * pc.f1, s = sin(ang) * pc.f1, o = t[partner];
   float y = lo ? x * c - o * s : o * s + x * c;
   if (isq) src.v[idx] = y;
-  else F16(pc.a5).v[((h - NH) * pc.u0 + pos) * 128 + d] = float16_t(y);
+  else kvstore(pc.a5, pc.u0, NKV, (h - NH) * pc.u0 + pos, d, y);
 }

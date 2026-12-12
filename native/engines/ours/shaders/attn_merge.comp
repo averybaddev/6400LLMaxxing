@@ -2,16 +2,16 @@
 #include "common.glsl"
 layout(constant_id = 0) const uint S = 16;
 layout(local_size_x = 128) in;
-// Flash-decoding, part 2: combine the S partial results per query head. a3 = partial O, a4 = partial (max, sum), a5 = out [NH][128], u1 = NH.
+// Flash-decoding, part 2: combine the S partial results per query head. a3 = partial O, a4 = partial (max, sum), a5 = out [NH][128], u1 = NH. Workgroup y = query row.
 void main() {
-  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, NH = pc.u1;
+  uint t = gl_WorkGroupID.y, h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, NH = pc.u1;
   F32 O = F32(pc.a3), MLb = F32(pc.a4);
-  float gm = -1e30; for (uint s = 0; s < S; s++) gm = max(gm, MLb.v[(s * NH + h) * 2]);
+  float gm = -1e30; for (uint s = 0; s < S; s++) gm = max(gm, MLb.v[((t * S + s) * NH + h) * 2]);
   float num = 0.0, den = 0.0;
   for (uint s = 0; s < S; s++) {
-    float m = MLb.v[(s * NH + h) * 2];
+    float m = MLb.v[((t * S + s) * NH + h) * 2];
     if (m <= -1e29) continue;  // empty split
-    float w = exp(m - gm); num += w * O.v[(s * NH + h) * 128 + d]; den += w * MLb.v[(s * NH + h) * 2 + 1];
+    float w = exp(m - gm); num += w * O.v[((t * S + s) * NH + h) * 128 + d]; den += w * MLb.v[((t * S + s) * NH + h) * 2 + 1];
   }
-  F32(pc.a5).v[h * 128 + d] = num / den;
+  F32(pc.a5).v[(t * NH + h) * 128 + d] = num / den;
 }

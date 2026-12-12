@@ -1,33 +1,33 @@
 #version 460
 #include "common.glsl"
+#include "kv.glsl"
 layout(constant_id = 0) const uint S = 16;         // position splits
 layout(constant_id = 1) const uint MAXCHUNK = 256; // max ctx / S
 layout(constant_id = 2) const uint G = 4;          // query heads per KV head (<= 4: one wave each)
 layout(local_size_x = 256) in;
 // Flash-decoding, part 1. Workgroup = (split, KV head); it serves the G query heads sharing that KV head, so K/V are read once.
 // a0 = q [NH][128] f32 (after RoPE), a1 = K cache, a2 = V cache (this layer), a3 = partial O [S][NH][128], a4 = partial (max, sum) [S][NH],
-// u0 = max ctx, u1 = NH, u2 = NKV.
+// u0 = max ctx, u1 = NH, u2 = NKV. Workgroup y = query row t (verify: position state[1] + t; q, partials offset by row).
 shared vec4 qv[G][32];
 shared float sc[G][MAXCHUNK];
 shared vec2 part[3][G][64];
 void main() {
   uint NH = pc.u1, NKV = pc.u2;
   uint kvh = gl_WorkGroupID.x % NKV, split = gl_WorkGroupID.x / NKV, tid = gl_LocalInvocationID.x;
-  uint n = U32(pc.a7).v[1] + 1, chunk = (n + S - 1) / S, p0 = split * chunk, p1 = min(n, p0 + chunk);
+  uint t = gl_WorkGroupID.y, n = U32(pc.a7).v[1] + t + 1, chunk = (n + S - 1) / S, p0 = split * chunk, p1 = min(n, p0 + chunk);
   F32 O = F32(pc.a3); F32 MLb = F32(pc.a4);
-  uint hbase = split * NH + kvh * G;
+  uint hbase = (t * S + split) * NH + kvh * G;
   if (p0 >= p1) {  // nothing to do for this split (short context): mark it empty
     if (tid < G) { MLb.v[(hbase + tid) * 2] = -1e30; MLb.v[(hbase + tid) * 2 + 1] = 0.0; }
     return;
   }
-  for (uint i = tid; i < G * 32; i += 256) qv[i / 32][i % 32] = V4(pc.a0).v[(kvh * G + i / 32) * 32 + i % 32];
+  for (uint i = tid; i < G * 32; i += 256) qv[i / 32][i % 32] = V4(pc.a0).v[(t * NH + kvh * G + i / 32) * 32 + i % 32];
   barrier();
   // Scores: 16 lanes per position, one 16-byte load each (8 halves), 16 positions in flight per pass.
-  U4 Kc = U4(pc.a1);
   uint g = tid / 16, l = tid % 16;
   // Each 16-lane cluster handles one position, so lanes leave the loop a whole cluster at a time (clustered reduction stays valid).
   for (uint p = p0 + g; p < p1; p += 16) {
-    uvec4 u = Kc.v[(kvh * pc.u0 + p) * 16 + l];
+    uvec4 u = kload(pc.a1, pc.u0, NKV, kvh * pc.u0 + p, l);
     vec4 k0 = vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y)), k1 = vec4(unpackHalf2x16(u.z), unpackHalf2x16(u.w));
     vec4 s = vec4(0);
     for (uint hh = 0; hh < G; hh++) s[hh] = dot(k0, qv[hh][2 * l]) + dot(k1, qv[hh][2 * l + 1]);
@@ -46,12 +46,11 @@ void main() {
   }
   barrier();
   // Weighted V: 64 lanes cover a 128-dim row as half2 pairs; 4 position groups; each V element serves all G heads.
-  U32 Vc = U32(pc.a2);
   uint d2 = tid % 64, pg = tid / 64;
   vec2 o[G];
   for (uint hh = 0; hh < G; hh++) o[hh] = vec2(0);
   for (uint p = p0 + pg; p < p1; p += 4) {
-    vec2 vv = unpackHalf2x16(Vc.v[(kvh * pc.u0 + p) * 64 + d2]); uint i = p - p0;
+    vec2 vv = unpackHalf2x16(vload(pc.a2, pc.u0, NKV, kvh * pc.u0 + p, d2)); uint i = p - p0;
     for (uint hh = 0; hh < G; hh++) o[hh] += sc[hh][i] * vv;
   }
   if (pg > 0) for (uint hh = 0; hh < G; hh++) part[pg - 1][hh][d2] = o[hh];

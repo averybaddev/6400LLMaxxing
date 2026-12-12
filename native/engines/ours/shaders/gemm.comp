@@ -3,7 +3,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #include "common.glsl"
 // Prefill GEMM: out[t][row] (+)= sum_k W[row][k] x[t][k], weights in our repacked GGUF formats, x int8 from quant_rows.
-// QT (compile-time): 4 Q4_K, 6 Q6_K, 1 Q1_0, 2 Q2_0. A workgroup computes a BM x BN tile, stepping K by 128: it unpacks the
+// QT (compile-time): 4 Q4_K, 6 Q6_K, 3 Q3_K, 1 Q1_0, 2 Q2_0. A workgroup computes a BM x BN tile, stepping K by 128: it unpacks the
 // weight tile to int8 bytes in LDS (Q6_K as q - 32, Q1_0 as +-1, Q2_0 as q - 1: signed; Q4_K as unsigned nibbles with its
 // min term taken from the activation sums), then every thread does 4 x 4 outputs with dot4. K step 128 keeps LDS near 20 KB (several workgroups per CU).
 // a0/a1/a2 = weight streams (as the matvec kernels), a3 = x int8 [T][K], a4 = x scale [T][K/32], a5 = x scale*sum [T][K/32],
@@ -38,8 +38,15 @@ vec2 scale_min(uvec4 h, uint s) {
   return vec2((byte_at(h, s + 4) & 0xFu) | ((byte_at(h, s - 4) >> 6) << 4), (byte_at(h, s + 4) >> 4) | ((byte_at(h, s) >> 6) << 4));
 }
 #endif
-#if QT == 6
-shared float Wsf[BM][8];  // Q6_K: d * int8 scale, per 16 positions (float: 32-bit integer multiplies are quarter rate)
+#if QT == 6 || QT == 3
+shared float Wsf[BM][8];  // Q6_K / Q3_K: d * scale, per 16 positions (float: 32-bit integer multiplies are quarter rate)
+#endif
+#if QT == 3
+uint byte_at(uvec4 h, uint k) { return (h[1 + (k >> 2)] >> (8 * (k & 3))) & 0xFFu; }
+float scale3(uvec4 h, uint s) {  // GGUF Q3_K 6-bit scale s, minus 32
+  uint lo = (byte_at(h, s & 7u) >> (4 * (s >> 3))) & 0xFu, hi = (byte_at(h, 8 + (s & 3u)) >> (2 * (s >> 2))) & 3u;
+  return float(int(lo | (hi << 4)) - 32);
+}
 #endif
 
 // Tile loads in two halves, so the next K step's global loads fly while this step computes:
@@ -54,6 +61,8 @@ struct WF {
   uvec4 q[NWI], h[NWI];
 #elif QT == 6
   uvec4 src[NWI], c[NWI], sc[NWI]; float d[NWI];
+#elif QT == 3
+  uvec4 hm[NWI], qs[NWI], h[NWI];
 #else
   uint u[NWI]; float d[NWI];
 #endif
@@ -69,6 +78,10 @@ WF fetch_w(uint m0, uint st) {
     const uint NB = K / 256; uint r = e / 4, lh = (e >> 1) & 1, sel = e & 1, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + st / 2;
     uint qi = (blk * 4 + 2 * (st % 2) + lh) * 3;
     f.src[t] = U4(pc.a0).v[qi + sel]; f.c[t] = U4(pc.a0).v[qi + 2]; f.sc[t] = U4(pc.a1).v[blk]; f.d[t] = float(F16(pc.a2).v[blk]);
+#elif QT == 3
+    // item (r, u, sel): unit u (hmask + the qs of half st % 2), groups j = sel, sel + 2
+    const uint NB = K / 256; uint r = e / 4, u = (e >> 1) & 1, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + st / 2, qi = (blk * 2 + u) * 3;
+    f.hm[t] = U4(pc.a0).v[qi]; f.qs[t] = U4(pc.a0).v[qi + 1 + st % 2]; f.h[t] = U4(pc.a1).v[blk];
 #elif QT == 1
     const uint NB = K / 128; uint r = e / 4, c = e % 4, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + st;
     f.u[t] = U4(pc.a0).v[blk][c]; f.d[t] = float(F16(pc.a1).v[blk]);
@@ -99,6 +112,14 @@ void store_w(WF f, uint st) {
       wst(r, 2 * g + lh, m | (sg << 1) | (sg << 2));
       uint k = 8 * n + lh + 2 * g;
       Wsf[r][2 * g + lh] = f.d[t] * float(bitfieldExtract(int(f.sc[t][k >> 2]), int(8 * (k & 3)), 8));
+    }
+#elif QT == 3
+    uint r = e / 4, u = (e >> 1) & 1, sel = e & 1, n = st % 2; float d = unpackHalf2x16(f.h[t].x).x;
+    for (uint hi = 0; hi < 2; hi++) {
+      uint j = sel + 2 * hi;
+      uvec4 q = ((f.qs[t] >> (2 * j)) & 0x03030303u) | (((f.hm[t] >> (4 * n + j)) & 0x01010101u) << 2);
+      wst(r, 2 * j + u, (q + 0x7C7C7C7Cu) ^ 0x80808080u);  // q - 4 as int8 per byte, no carries
+      Wsf[r][2 * j + u] = d * scale3(f.h[t], 8 * n + 2 * j + u);
     }
 #elif QT == 1
     uint r = e / 4, c = e % 4, bits = f.u[t], o[8];
@@ -154,7 +175,7 @@ void main() {
       for (uint j = 0; j < TN; j++) { b0[j] = Xq[(tc + 16 * j) * RS + 2 * sb]; b1[j] = Xq[(tc + 16 * j) * RS + 2 * sb + 1]; xd[j] = Xd[tc + 16 * j][sb]; }
       for (uint i = 0; i < TM; i++) {
         uint r = tr + 16 * i;
-#if QT == 6
+#if QT == 6 || QT == 3
         float w0 = Wsf[r][2 * sb], w1 = Wsf[r][2 * sb + 1];
 #else
         float ws = Wsc[r][sb];
@@ -168,7 +189,7 @@ void main() {
             s0 = dotPacked4x8AccSatEXT(int(a0[i][k]), int(b0[j][k]), s0);
             s1 = dotPacked4x8AccSatEXT(int(a1[i][k]), int(b1[j][k]), s1);
           }
-#if QT == 6
+#if QT == 6 || QT == 3
           acc[i][j] += xd[j] * (w0 * float(s0) + w1 * float(s1));
 #elif QT == 4
           acc[i][j] += ws * xd[j] * float(s0 + s1) - wm * Xs[tc + 16 * j][sb];

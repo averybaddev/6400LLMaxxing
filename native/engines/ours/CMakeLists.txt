@@ -25,7 +25,7 @@ foreach(t 4 8 16 32 64)
   endforeach()
 endforeach()
 # prefill GEMM per weight type
-foreach(q q4k:4 q6k:6 q10:1 q20:2)
+foreach(q q4k:4 q6k:6 q3k:3 q10:1 q20:2)
   string(REPLACE ":" ";" qq ${q})
   list(GET qq 0 name)
   list(GET qq 1 qt)
@@ -51,6 +51,13 @@ foreach(t 4 8 16 32 64)
       DEPENDS shaders/matvec_lowbit.comp ${inc})
     list(APPEND SPV ${out})
   endforeach()
+  # Q3_K matvec (int8 input only; named like the int8 variants of the other k-quants)
+  set(out ${CMAKE_CURRENT_BINARY_DIR}/shaders/matvec_q3k_t${t}_q8.spv)
+  add_custom_command(OUTPUT ${out}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders
+    COMMAND glslc --target-env=vulkan1.3 -O -DTPR=${t}u ${CMAKE_CURRENT_SOURCE_DIR}/shaders/matvec_q3k.comp -o ${out}
+    DEPENDS shaders/matvec_q3k.comp ${inc})
+  list(APPEND SPV ${out})
 endforeach()
 add_custom_target(ours_shaders ALL DEPENDS ${SPV})
 add_executable(ours ours.cpp)

@@ -38,8 +38,11 @@ for tpr, nr, wg, rb, ks in itertools.product([4, 8, 16, 32, 64], [1, 2, 4], [128
 print("BEST:", {k: (round(v[0]), v[1]) for k, v in best.items()})
 if "--write" in sys.argv:
     os.makedirs(f"{ROOT}/models/tune", exist_ok=True)
-    with open(f"{ROOT}/models/tune/{NAME}.cfg", "w") as f:
+    path = f"{ROOT}/models/tune/{NAME}.cfg"  # keep verify-pass lines (tools/tune_verify.py)
+    vlines = [l for l in open(path).read().splitlines() if "_n" in l or l.startswith("# verify")] if os.path.exists(path) else []
+    with open(path, "w") as f:
         f.write(f"# Launch shapes for {NAME} on the RX 6400, written by tools/tune_matvec.py\n")
         f.write("# key = <type><K>_<mode: 0 norm-in, 1 add-out, 2 norm-in dual silu>; value = threads/row, rows/group, workgroup, K split, row blocks\n")
         for k, (_, c) in sorted(best.items()): f.write(f"{k}=" + ",".join(map(str, c)) + "\n")
+        if vlines: f.write("\n".join(vlines) + "\n")
     print("wrote", f"models/tune/{NAME}.cfg")

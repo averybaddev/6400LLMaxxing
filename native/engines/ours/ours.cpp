@@ -23,8 +23,7 @@
 static void die(const char* m) { fprintf(stderr, "%s\n", m); exit(1); }
 
 // ---- Model shape, filled from the GGUF at load ----
-static uint32_t D, F, NL, NH, NKV, HD, NV;
-constexpr uint32_t GGML_F32 = 0, GGML_Q4_K = 12, GGML_Q6_K = 14, GGML_Q1_0 = 41, GGML_Q2_0 = 42;
+constexpr uint32_t GGML_F32 = 0, GGML_Q3_K = 11, GGML_Q4_K = 12, GGML_Q6_K = 14, GGML_Q1_0 = 41, GGML_Q2_0 = 42;
 
 // ---- Minimal GGUF reader ----
 struct Tensor { uint32_t type; std::vector<uint64_t> ne; uint64_t off; };
@@ -132,6 +131,7 @@ struct Mat { uint32_t type, rows, K; uint64_t a0, a1, a2; };
 struct Layer { Mat q, k, v, o, gate, up, down; uint64_t attn_norm, ffn_norm, q_norm, k_norm; };
 
 struct Engine {
+  uint32_t D, F, NL, NH, NKV, HD, NV;  // model shape
   Gguf g; Buf weights, kv, act, host, rb; uint32_t maxctx; std::string name;
   std::vector<Layer> L; Mat embd, head; uint64_t out_norm, rope_a;
   // architecture details: RMS eps, NEOX vs adjacent RoPE pairs, QK norm, per-pair RoPE frequency, RoPE magnitude, BOS
@@ -143,9 +143,14 @@ struct Engine {
   VkCommandPool pool; VkCommandBuffer cb;
   VkQueryPool qp = VK_NULL_HANDLE; std::vector<std::string> stage; std::string cur;  // profiling: one timestamp per stage
 
-  size_t used = 0;
-  uint64_t place(size_t n) { size_t o = used; used = (used + n + 255) / 256 * 256; return weights.addr + o; }
-  uint8_t* hostp(uint64_t a) { return weights.map + (a - weights.addr); }
+  size_t used = 0, sused = 0; bool sysp = false; Buf sysw{};  // sysp: place into sysw (cached system RAM) instead of VRAM
+  // KV cache: f16, or (OURS_KV8=1) int8 with an f16 scale per 32 dims (shaders/kv.glsl). Bytes of K (or V) per layer:
+  bool kv8 = getenv("OURS_KV8") && atoi(getenv("OURS_KV8"));
+  uint64_t kvbytes() const { return (uint64_t)NKV * maxctx * (kv8 ? HD + 8 : HD * 2); }
+  uint64_t place(size_t n) {
+    size_t& u = sysp ? sused : used; size_t o = u; u = (u + n + 255) / 256 * 256; return (sysp ? sysw.addr : weights.addr) + o;
+  }
+  uint8_t* hostp(uint64_t a) { return sysw.size && a >= sysw.addr && a < sysw.addr + sysw.size ? sysw.map + (a - sysw.addr) : weights.map + (a - weights.addr); }
 
   // Pass 1 (weights.map == nullptr) only counts bytes; pass 2 writes.
   uint64_t f32(const std::string& n, uint32_t len) {
@@ -172,6 +177,15 @@ struct Engine {
         }
         memcpy(hostp(m.a1) + b * 16, s + 192, 16); memcpy(hostp(m.a2) + b * 2, s + 208, 2);
       }
+    } else if (t.type == GGML_Q3_K) {  // block: hmask[32], qs[64], scales[12], d
+      m.a0 = place(nb * 96); m.a1 = place(nb * 16);
+      if (weights.map) for (size_t b = 0; b < nb; b++) {
+        const uint8_t* s = src + b * 110; uint8_t* q = hostp(m.a0) + b * 96; uint8_t* h = hostp(m.a1) + b * 16;
+        for (int u = 0; u < 2; u++) {  // unit u: hmask bytes 16u.., qs of half 0 (bytes 16u..), qs of half 1 (32 + 16u..)
+          memcpy(q + u * 48, s + 16 * u, 16); memcpy(q + u * 48 + 16, s + 32 + 16 * u, 16); memcpy(q + u * 48 + 32, s + 32 + 32 + 16 * u, 16);
+        }
+        memcpy(h, s + 108, 2); h[2] = h[3] = 0; memcpy(h + 4, s + 96, 12);
+      }
     } else if (t.type == GGML_Q1_0 || t.type == GGML_Q2_0) {  // block: d, then 16 B of bits (128 x 1 bit or 64 x 2 bits)
       bool one = t.type == GGML_Q1_0; size_t nbl = (size_t)rows * (K / (one ? 128 : 64));
       m.a0 = place(nbl * 16); m.a1 = place(nbl * 2);
@@ -188,8 +202,10 @@ struct Engine {
     return m;
   }
   void build() {
-    used = 0; L.resize(NL);
-    embd = mat("token_embd.weight", D, NV); out_norm = f32("output_norm.weight", D);
+    used = 0; sused = 0; L.resize(NL);
+    // untied: the embedding table is only read one row per token, so it stays in system RAM (as llama.cpp does) and saves VRAM
+    sysp = g.has("output.weight") && !getenv("OURS_EMBD_VRAM");
+    embd = mat("token_embd.weight", D, NV); sysp = false; out_norm = f32("output_norm.weight", D);
     head = g.has("output.weight") ? mat("output.weight", D, NV) : embd;  // tied embeddings reuse token_embd as the LM head
     rope_a = floats(rope_freq);
     for (uint32_t l = 0; l < NL; l++) {
@@ -253,22 +269,23 @@ struct Engine {
     maxctx = ctx; g.open(path); hparams();
     name = path; name = name.substr(name.rfind('/') + 1); name = name.substr(0, name.rfind('.'));
     weights.map = nullptr; weights.addr = 0; build();  // measure
-    size_t total = used; weights = alloc(total, BAR); build();  // write
+    size_t total = used; weights = alloc(total, BAR); if (sused) sysw = alloc(sused, SYS); build();  // write
     munmap(g.map, g.size);
-    kv = alloc((size_t)2 * NL * NKV * maxctx * HD * 2, DEV);
-    act = alloc(((size_t)4 * D + 2 * NH * HD + 2 * NKV * HD + F + SPLITS * NH * (HD + 2) + 64 * D) * 4 + 16 * 256, BAR);
+    kv = alloc((size_t)2 * NL * kvbytes(), DEV);
+    act = alloc(((size_t)4 * D + 2 * NH * HD + 2 * NKV * HD + F + VMAX * SPLITS * NH * (HD + 2) + 64 * D) * 4 + 16 * 256, BAR);
     size_t o = 0; auto carve = [&](size_t n) { uint64_t a = act.addr + o; o += (n * 4 + 255) / 256 * 256; return a; };
-    x = carve(D); q = carve(NH * HD); k = carve(NKV * HD); v = carve(NKV * HD); att = carve(NH * HD); ffn = carve(F); opart = carve(SPLITS * NH * HD); mlpart = carve(SPLITS * NH * 2); partial = carve(64 * D);  // K-split partial sums: [KS][NC][rows], KS * NC <= 64
+    x = carve(D); q = carve(NH * HD); k = carve(NKV * HD); v = carve(NKV * HD); att = carve(NH * HD); ffn = carve(F); opart = carve(VMAX * SPLITS * NH * HD); mlpart = carve(VMAX * SPLITS * NH * 2); partial = carve(64 * D);  // K-split partial sums: [KS][NC][rows], KS * NC <= 64
     host = alloc(NV * 4 + (maxctx + 8) * 4 + 64, BAR);
     logits_a = host.addr; logits = (float*)host.map; state_a = host.addr + NV * 4; state = (uint32_t*)(host.map + NV * 4);
     vout_a = state_a + (maxctx + 8) * 4; vout = state + maxctx + 8;  // verify: argmax per row
-    fprintf(stderr, "weights %.1f MiB, KV cache %.1f MiB (ctx %u)\n", total / 1048576.0, kv.size / 1048576.0, maxctx);
+    if (sused) fprintf(stderr, "token embeddings in system RAM: %.1f MiB\n", sused / 1048576.0);
+    fprintf(stderr, "weights %.1f MiB, KV cache %.1f MiB (ctx %u%s)\n", total / 1048576.0, kv.size / 1048576.0, maxctx, kv8 ? ", int8" : "");
   }
 
   // Launch shape per matrix kind: threads per row, rows per thread group, workgroup size. Overridable for tuning:
   // OURS_CFG="q4k4096_1=32,2,256;q4k9728_1=..."
   struct Cfg { uint32_t tpr, nr, wg, ks = 1, rb = 1; };
-  std::map<std::string, Cfg> cfg;
+  std::map<std::string, Cfg> cfg, vcfg;  // vcfg: batched (verify) launch shapes, key <kind>_n<tokens> (tools/tune_verify.py)
   std::string tuneDir;
   bool q8 = !getenv("OURS_Q8") || atoi(getenv("OURS_Q8"));  // int8 input + dot4 matvec (default); OURS_Q8=0: float input
   void apply_cfg(const std::string& s, const char* what) {  // "key=tpr,nr,wg[,ks[,rb]]" items separated by ';' or newlines
@@ -285,6 +302,7 @@ struct Engine {
       if (item.empty()) continue;
       size_t eq = item.find('='); Cfg c;
       if (eq == std::string::npos || sscanf(item.c_str() + eq + 1, "%u,%u,%u,%u,%u", &c.tpr, &c.nr, &c.wg, &c.ks, &c.rb) < 3) die((std::string("bad cfg item in ") + what + ": " + item).c_str());
+      if (item.find("_n") != std::string::npos) { vcfg[item.substr(0, eq)] = c; continue; }  // verify pass: <kind>_n<tokens>
       if (!cfg.count(item.substr(0, eq))) { fprintf(stderr, "%s: ignoring %s (not used by this model)\n", what, item.c_str()); continue; }
       cfg[item.substr(0, eq)] = c;
     }
@@ -306,15 +324,16 @@ struct Engine {
     for (auto& [k, c] : cfg) {
       int mode = k.back() - '0'; uint32_t K = std::stoul(k.substr(3, k.find('_') - 3));
       bool norm = mode != 1, dual = mode == 2, add = mode == 1;  // 0: norm in, 1: add out, 2: norm + dual silu
-      std::string ty = k.substr(0, 3);  // q4k, q6k: float or int8 input (q8); q10, q20: int8 input always
-      P[k] = pipe("matvec_" + ty + "_t" + std::to_string(c.tpr) + (q8 && ty[2] == 'k' ? "_q8" : ""), {c.wg, K, 0, c.nr, norm, dual, add, c.ks, c.rb});
+      std::string ty = k.substr(0, 3);  // q4k, q6k: float or int8 input (q8); q3k, q10, q20: int8 input always
+      P[k] = pipe("matvec_" + ty + "_t" + std::to_string(c.tpr) + ((q8 || ty == "q3k") && ty[2] == 'k' ? "_q8" : ""), {c.wg, K, 0, c.nr, norm, dual, add, c.ks, c.rb});
       if (c.ks > 1 && (mode != 1 || K % (256 * c.ks))) die(("K split only for add-out kinds with whole blocks: " + k).c_str());
     }
-    P["embed"] = pipe("embed", {D, embd.type == GGML_Q6_K ? 1u : embd.type == GGML_Q1_0 ? 2u : embd.type == GGML_Q2_0 ? 3u : 0u}); P["qk_rope"] = pipe("qk_rope", {}); P["add_partials"] = pipe("add_partials", {});
-    P["attn_split"] = pipe("attn_split", {SPLITS, maxctx / SPLITS, NH / NKV}); P["attn_merge"] = pipe("attn_merge", {SPLITS}); P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
+    P["embed"] = pipe("embed", {D, embd.type == GGML_Q6_K ? 1u : embd.type == GGML_Q1_0 ? 2u : embd.type == GGML_Q2_0 ? 3u : embd.type == GGML_Q3_K ? 4u : 0u}); P["qk_rope"] = pipe("qk_rope", {0, 0, 0, 0, 0, 0, 0, 0, 0, kv8}); P["add_partials"] = pipe("add_partials", {});
+    P["attn_split"] = pipe("attn_split", {SPLITS, maxctx / SPLITS, NH / NKV, 0, 0, 0, 0, 0, 0, kv8}); P["attn_merge"] = pipe("attn_merge", {SPLITS}); P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
   }
+  static const char* ty(uint32_t type) { return type == GGML_Q6_K ? "q6k" : type == GGML_Q3_K ? "q3k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k"; }
   static std::string key(uint32_t type, uint32_t K, int mode) {
-    return std::string(type == GGML_Q6_K ? "q6k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k") + std::to_string(K) + "_" + std::to_string(mode);
+    return std::string(ty(type)) + std::to_string(K) + "_" + std::to_string(mode);
   }
 
   Buf dumpb{}; size_t dump_bytes = 0;  // debugging: after every stage, copy x..ffn activations here (see "determinism")
@@ -348,6 +367,11 @@ struct Engine {
   void mv(const Mat& m, int mode, uint64_t in, uint64_t normw, uint64_t out, const Mat* m2 = nullptr) {
     bool q6 = m.type == GGML_Q6_K; PC pc{};
     pc.a[0] = m.a0; pc.a[1] = m.a1; pc.a[2] = q6 ? m.a2 : (m2 ? m2->a0 : 0); pc.a[3] = m2 ? m2->a1 : 0;
+    if (m2 && m2->type != m.type) die("gate and up must have the same type");
+    if (q6 && m2) {  // Q6_K dual: the kernel finds the second matrix at one offset from all three streams (built back to back)
+      if (m2->type != m.type || m2->a1 - m.a1 != m2->a0 - m.a0 || m2->a2 - m.a2 != m2->a0 - m.a0 || m2->a0 - m.a0 > 0xFFFFFFFFull) die("Q6_K gate/up not laid out back to back");
+      pc.u1 = m2->a0 - m.a0;
+    }
     pc.a[4] = in; pc.a[5] = normw; pc.a[6] = out; pc.u0 = m.rows; pc.f0 = eps;
     std::string k = key(m.type, m.K, mode); const Cfg& c = cfg[k]; uint32_t per = c.wg / c.tpr * c.nr * c.rb;
     uint32_t groups = (m.rows + per - 1) / per;  // a ragged last group clamps its row reads and skips writes (vocab 151669)
@@ -369,7 +393,7 @@ struct Engine {
     barrier();  // orders this token after the previous submission of the same buffer
     if (qp) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 0);
     PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = x; dispatch("embed", 1, e); barrier();
-    const uint64_t kvl = (uint64_t)NKV * maxctx * HD * 2;  // bytes of K (or V) per layer
+    const uint64_t kvl = kvbytes();
     for (uint32_t l = 0; l < NL; l++) {
       const Layer& y = L[l];
       mv(y.q, 0, x, y.attn_norm, q); mv(y.k, 0, x, y.attn_norm, k); mv(y.v, 0, x, y.attn_norm, v); barrier();  // q/k/v overlap
@@ -436,7 +460,7 @@ struct Engine {
   uint32_t gtm = getenv("OURS_GTILE") ? getenv("OURS_GTILE")[0] - '0' : 4, gtn = getenv("OURS_GTILE") ? getenv("OURS_GTILE")[2] - '0' : 4;  // GEMM micro-tile, e.g. 4x8  // LOGROWS: rows per all-logits slice (check / kld)
   Buf pf{}, pfl{}; uint64_t PX = 0, PS16, PQ8, PD8, PS8, PQ, PK, PV, PATT, PG, PU, PLOG;
   VkCommandPool ppool = VK_NULL_HANDLE; VkCommandBuffer pcb; std::vector<VkCommandBuffer> pcbs; uint32_t pci = 0;
-  static const char* ty(uint32_t type) { return type == GGML_Q6_K ? "q6k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k"; }
+
   void pf_init() {
     if (PX) return;
     uint32_t Kmax = std::max({D, F, NH * HD});
@@ -455,7 +479,7 @@ struct Engine {
     for (auto& y : L) { gp(y.q); gp(y.k); gp(y.v); gp(y.o); gp(y.gate); gp(y.up); gp(y.down); }
     gp(head);
     for (uint32_t K : {D, NH * HD, F}) for (uint32_t mode = 0; mode < 3; mode++) P[qk(K, mode)] = pipe("quant_rows", {K, mode});
-    P["attn_prefill"] = pipe("attn_prefill", {NH / NKV, getenv("OURS_ATT32") ? 0u : 1u});  // OURS_ATT32: fp32-only attention
+    P["attn_prefill"] = pipe("attn_prefill", {NH / NKV, getenv("OURS_ATT32") ? 0u : 1u, 0, 0, 0, 0, 0, 0, 0, kv8});  // OURS_ATT32: fp32-only attention
     fprintf(stderr, "prefill buffers %.1f MiB\n", n / 1048576.0);
   }
   static std::string gk(const Mat& m, bool add) { return std::string("gemm_") + ty(m.type) + std::to_string(m.K) + (add ? "a" : "w"); }
@@ -510,7 +534,7 @@ struct Engine {
       set_state(&p0, 1, 1); set_state((const uint32_t*)toks, 2 + p0, T);
       PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; dispatch("embed", T, e); barrier();
     }, false);
-    const uint64_t kvl = (uint64_t)NKV * maxctx * HD * 2;
+    const uint64_t kvl = kvbytes();
     for (uint32_t l = 0; l < NL; l++) pf_run([&] {
       const Layer& y = L[l];
       quant(D, 1, PX, y.attn_norm, T); barrier();
@@ -558,15 +582,23 @@ struct Engine {
   void mvb(const Mat& m, int mode, uint64_t out, uint32_t nc, const Mat* m2 = nullptr) {
     std::string k = key(m.type, m.K, mode), kb = k + "_n" + std::to_string(nc);
     Cfg c = cfg[k];
+    if (vcfg.count(kb)) c = vcfg[kb];
+    else if (nc > 2) { c.tpr = 8; c.nr = 1; }  // untuned default: 8 lanes per row share each input read (LDS broadcast)
     // LDS holds the int8 input of all columns (K / KS * 11/8 bytes each): split K further for add-out kinds to keep it small
     while (nc * m.K / c.ks * 11 / 8 > 32768 && mode == 1 && m.K % (256 * c.ks * 2) == 0 && c.ks * 2 * nc <= 64) c.ks *= 2;
-    if (c.nr * nc > 8) c.nr = 1;
+    if (getenv("OURS_VNR")) c.nr = atoi(getenv("OURS_VNR"));
+    if (getenv("OURS_VTPR")) c.tpr = atoi(getenv("OURS_VTPR"));
     if (!P.count(kb)) {
       std::string ty = k.substr(0, 3);
       P[kb] = pipe("matvec_" + ty + "_t" + std::to_string(c.tpr) + (ty[2] == 'k' ? "_q8" : ""), {c.wg, m.K, 0, c.nr, false, mode == 2, mode == 1, c.ks, c.rb, nc, true});
     }
     bool q6 = m.type == GGML_Q6_K; PC pc{};
     pc.a[0] = m.a0; pc.a[1] = m.a1; pc.a[2] = q6 ? m.a2 : (m2 ? m2->a0 : 0); pc.a[3] = m2 ? m2->a1 : 0;
+    if (m2 && m2->type != m.type) die("gate and up must have the same type");
+    if (q6 && m2) {  // Q6_K dual: the kernel finds the second matrix at one offset from all three streams (built back to back)
+      if (m2->type != m.type || m2->a1 - m.a1 != m2->a0 - m.a0 || m2->a2 - m.a2 != m2->a0 - m.a0 || m2->a0 - m.a0 > 0xFFFFFFFFull) die("Q6_K gate/up not laid out back to back");
+      pc.u1 = m2->a0 - m.a0;
+    }
     pc.a[4] = PQ8; pc.a[5] = PD8; pc.a[8] = PS16; pc.a[6] = out; pc.u0 = m.rows;
     uint32_t per = c.wg / c.tpr * c.nr * c.rb, groups = (m.rows + per - 1) / per;
     if (c.ks > 1) {
@@ -590,7 +622,7 @@ struct Engine {
     }
     barrier();
     PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; dispatch("embed", T, e); barrier();
-    const uint64_t kvl = (uint64_t)NKV * maxctx * HD * 2;
+    const uint64_t kvl = kvbytes();
     for (uint32_t l = 0; l < NL; l++) {
       const Layer& y = L[l];
       quant(D, 1, PX, y.attn_norm, T, true); barrier();
@@ -598,8 +630,9 @@ struct Engine {
       PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * l) * kvl; r.a[6] = kv.addr + (2 * l + 1) * kvl;
       r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
       dispatch("qk_rope", NH + 2 * NKV, r, T); barrier();
-      PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = T;
-      dispatch("attn_prefill", NKV, a, (T + 3) / 4); barrier();
+      PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV;
+      dispatch("attn_split", NKV * SPLITS, a, T); barrier();  // flash-decoding, one workgroup row per token: the prefill kernel leaves most CUs idle
+      dispatch("attn_merge", NH, a, T); barrier();
       quant(NH * HD, 0, PATT, 0, T, true); barrier();
       mvb(y.o, 1, PX, T); barrier();
       quant(D, 1, PX, y.ffn_norm, T, true); barrier();
@@ -638,6 +671,14 @@ struct Engine {
     return vout;
   }
   VkCommandPool vpool = VK_NULL_HANDLE; VkCommandBuffer scb_v = VK_NULL_HANDLE;
+  // Logits of the last verify pass ([T][NV], cached RAM) for check / kld.
+  const float* verify_logits(uint32_t T) {
+    if (!pfl.size) pfl = alloc((size_t)LOGROWS * NV * 4, SYS);
+    pf_run([&] {
+      VkBufferCopy bc{PLOG - pf.addr, 0, (VkDeviceSize)T * NV * 4}; vkCmdCopyBuffer(cb, pf.b, pfl.b, 1, &bc);
+    });
+    return (const float*)pfl.map;
+  }
 };
 
 static void init_vulkan() {
@@ -686,10 +727,18 @@ int main(int argc, char** argv) {
     int npf = getenv("OURS_PREFILL") ? std::min(n, atoi(getenv("OURS_PREFILL"))) : 0, lb = npf > 0 ? (npf - 1) / Engine::UB * Engine::UB : 0, skipped = 0;
     if (npf > 0) e.prefill(toks.data(), npf, 0, false);
     const float* slice = nullptr;
+    int vt = getenv("OURS_VERIFY") ? atoi(getenv("OURS_VERIFY")) : 0;  // positions npf.. in verify passes of vt tokens
+    const uint32_t* vo = nullptr; int v0 = 0;
     for (int i = 0; i < n; i++) {
       const float* o;
       if (i < lb) { skipped++; continue; }
-      if (i < npf) { int r = i - lb; if (r % Engine::LOGROWS == 0) slice = e.pf_logits(r, std::min((int)Engine::LOGROWS, npf - i)); o = slice + (size_t)(r % Engine::LOGROWS) * NV; }
+      if (vt && i >= npf) {
+        if ((i - npf) % vt == 0) { int T = std::min(vt, n - i); vo = e.verify(&toks[i], T, i); slice = e.verify_logits(T); v0 = i; }
+        o = slice + (size_t)(i - v0) * e.NV;
+        int ao = 0; for (uint32_t v = 0; v < e.NV; v++) if (o[v] > o[ao]) ao = v;
+        if ((int)vo[i - v0] != ao) fprintf(stderr, "pos %d: GPU verify argmax %u != CPU argmax %d\n", i, vo[i - v0], ao);
+      } else
+      if (i < npf) { int r = i - lb; if (r % Engine::LOGROWS == 0) slice = e.pf_logits(r, std::min((int)Engine::LOGROWS, npf - i)); o = slice + (size_t)(r % Engine::LOGROWS) * e.NV; }
       else { e.feed(toks[i], i); o = e.rb_logits; }
       const float* r = &ref[(size_t)i * nv];
       int ar = 0, ao = 0; double mr = -1e30, mo = -1e30;
@@ -697,7 +746,7 @@ int main(int argc, char** argv) {
       double zr = 0, zo = 0; for (int v = 0; v < nv; v++) { zr += exp(r[v] - mr); zo += exp(o[v] - mo); }
       double kl = 0; for (int v = 0; v < nv; v++) { double lpr = r[v] - mr - log(zr), lpo = o[v] - mo - log(zo); kl += exp(lpr) * (lpr - lpo); }
       kl_sum += kl; kl_max = std::max(kl_max, kl); top1 += ar == ao;
-      if (i >= npf && (int)e.state[0] != ao) fprintf(stderr, "pos %d: GPU argmax %u != CPU argmax %d\n", i, e.state[0], ao);
+      if (i >= npf && !vt && (int)e.state[0] != ao) fprintf(stderr, "pos %d: GPU argmax %u != CPU argmax %d\n", i, e.state[0], ao);
       if (i < 3 || ar != ao) fprintf(stderr, "pos %d: ref top %d (%.3f) ours %d (%.3f) KL %.5f\n", i, ar, r[ar], ao, o[ao], kl);
     }
     n -= skipped;
@@ -706,7 +755,7 @@ int main(int argc, char** argv) {
     FILE* f = fopen(argv[3], "rb"); if (!f) die("no .kld file");
     char magic[8]; uint32_t n_ctx; int32_t n_vocab, n_chunk;
     if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "_logits_", 8) || fread(&n_ctx, 4, 1, f) != 1 || fread(&n_vocab, 4, 1, f) != 1 || fread(&n_chunk, 4, 1, f) != 1) die("bad .kld header");
-    if (n_vocab != (int)NV) die("vocabulary mismatch");
+    if (n_vocab != (int)e.NV) die("vocabulary mismatch");
     if (argc > 4) n_chunk = std::min(n_chunk, atoi(argv[4]));
     int bos = argc > 5 ? atoi(argv[5]) : e.bos;  // llama.cpp puts BOS at the start of each chunk when the model adds one
     std::vector<int32_t> toks((size_t)n_ctx * n_chunk);
@@ -727,15 +776,19 @@ int main(int argc, char** argv) {
       bool pfm = getenv("OURS_PREFILL") && n_ctx - 1 <= Engine::UB;  // whole chunk through the batched prefill
       if (pfm) { std::vector<int32_t> ct(t, t + n_ctx - 1); if (bos >= 0) ct[0] = bos; e.prefill(ct.data(), n_ctx - 1, 0, false); }
       const float* slice = nullptr;
+      int vt = getenv("OURS_VERIFY") ? atoi(getenv("OURS_VERIFY")) : 0;  // whole chunk through verify passes of vt tokens
+      std::vector<int32_t> ct(t, t + n_ctx); if (bos >= 0) ct[0] = bos;
+      const float* vl = nullptr; int v0 = 0;
       for (int i = 0; i < (int)n_ctx - 1; i++) {
-        if (!pfm) e.feed(i == 0 && bos >= 0 ? bos : t[i], i);
+        if (vt && !pfm && i % vt == 0) { int T = std::min(vt, (int)n_ctx - 1 - i); e.verify(&ct[i], T, i); vl = e.verify_logits(T); v0 = i; }
+        if (!pfm && !vt) e.feed(i == 0 && bos >= 0 ? bos : t[i], i);
         if (getenv("OURS_DEBUG")) {
-          bool bad = false; for (uint32_t v = 0; v < NV && !bad; v++) bad = !std::isfinite(e.rb_logits[v]);
+          bool bad = false; for (uint32_t v = 0; v < e.NV && !bad; v++) bad = !std::isfinite(e.rb_logits[v]);
           if (bad) { fprintf(stderr, "chunk %d pos %d token %d: non-finite logits\n", c, i, t[i]); exit(2); }
         }
         if (i < first) continue;
         if (pfm && (i == first || (i - first) % Engine::LOGROWS == 0)) slice = e.pf_logits(i, std::min((int)Engine::LOGROWS, (int)n_ctx - 1 - i));
-        const float* lo = pfm ? slice + (size_t)((i - first) % Engine::LOGROWS) * NV : e.rb_logits;
+        const float* lo = pfm ? slice + (size_t)((i - first) % Engine::LOGROWS) * e.NV : vt ? vl + (size_t)(i - v0) * e.NV : e.rb_logits;
         const uint16_t* b = &base[(size_t)(i - first) * nv];
         float scale, minlp; memcpy(&scale, b, 4); memcpy(&minlp, b + 2, 4); b += 4;
         int tok = t[i + 1], imax = 0; float mx = lo[0];
@@ -766,7 +819,7 @@ int main(int argc, char** argv) {
     for (uint32_t ps = 0; ps < passes; ps++) {
       uint32_t diff = 0, first = UINT32_MAX; bool reported = false;
       for (uint32_t i = 0; i < n; i++) {
-        e.feed((i * 7919u + 13u) % (NV - 1000), i);
+        e.feed((i * 7919u + 13u) % (e.NV - 1000), i);
         if (e.dump_bytes && !reported && i > 0) {  // pos 0 snapshots hold leftovers from before the pass
           std::vector<uint64_t> sh(e.stage.size());
           for (size_t st = 0; st < sh.size(); st++) {
@@ -781,7 +834,7 @@ int main(int argc, char** argv) {
           }
         }
         uint64_t h = 1469598103934665603ull; const uint8_t* b = (const uint8_t*)e.rb_logits;
-        for (size_t j = 0; j < (size_t)NV * 4; j++) h = (h ^ b[j]) * 1099511628211ull;
+        for (size_t j = 0; j < (size_t)e.NV * 4; j++) h = (h ^ b[j]) * 1099511628211ull;
         if (ps == 0) h0[i] = h; else if (h != h0[i]) { diff++; if (first == UINT32_MAX) first = i; }
       }
       if (ps) printf("pass %u: %u of %u positions differ from pass 0 (first at %d)\n", ps, diff, n, first == UINT32_MAX ? -1 : (int)first);
@@ -819,22 +872,30 @@ int main(int argc, char** argv) {
     printf("total %.2f ms\n", tot / 1e3);
   } else if (cmd == "pp") {  // ours pp <model> <n_prompt> [reps]: prompt processing speed (batched prefill from position 0)
     uint32_t np = atoi(argv[3]), reps = argc > 4 ? atoi(argv[4]) : 3; if (np > e.maxctx) die("n_prompt > max ctx");
-    std::vector<int32_t> toks(np); for (uint32_t i = 0; i < np; i++) toks[i] = (i * 7919u + 13u) % (NV - 1000);
+    std::vector<int32_t> toks(np); for (uint32_t i = 0; i < np; i++) toks[i] = (i * 7919u + 13u) % (e.NV - 1000);
     e.prefill(toks.data(), np, 0);  // warm-up
     std::vector<double> ts;
     for (uint32_t r = 0; r < reps; r++) { double t = now(); e.prefill(toks.data(), np, 0); ts.push_back(now() - t); }
     std::sort(ts.begin(), ts.end()); double dt = ts[ts.size() / 2];
     printf("{\"n_prompt\": %u, \"seconds\": %.4f, \"tok_s\": %.2f, \"next_token\": %u}\n", np, dt, np / dt, e.state[0]);
     if (!e.pfprof.empty()) { double tot = 0; for (auto& [k, v] : e.pfprof) tot += v; for (auto& [k, v] : e.pfprof) fprintf(stderr, "%-40s %9.2f ms  %5.1f%%\n", k.c_str(), v / (reps + 1), 100 * v / tot); }
-  } else if (cmd == "gen") {  // ours gen <model> <prompt.tok> <n_gen> [spec]: greedy generation from a token-id file;
-    // spec 1: n-gram prompt-lookup drafts (OURS_DRAFT = max draft tokens, default 7) checked by verify()
+  } else if (cmd == "gen") {  // ours gen <model> <prompt.tok> <n_gen> [spec]: greedy generation from a token-id file.
+    // spec 1: n-gram prompt-lookup drafts; 2: draft model (OURS_DRAFT_MODEL); 3: n-gram when it matches, else draft model.
+    // Drafts are checked by verify(); OURS_DRAFT = max draft tokens (default 7).
     std::vector<int32_t> h; { FILE* f = fopen(argv[3], "r"); if (!f) die("no prompt file"); int t; while (fscanf(f, "%d", &t) == 1) h.push_back(t); fclose(f); }
-    uint32_t ng = atoi(argv[4]); bool spec = argc > 5 && atoi(argv[5]);
+    uint32_t ng = atoi(argv[4]), spec = argc > 5 ? atoi(argv[5]) : 0;
     uint32_t kmax = getenv("OURS_DRAFT") ? atoi(getenv("OURS_DRAFT")) : 7, nmin = getenv("OURS_NGRAM_MIN") ? atoi(getenv("OURS_NGRAM_MIN")) : 2, nmax = 4;
     kmax = std::min(kmax, Engine::VMAX - 1);
     bool stop_eos = !getenv("OURS_NO_EOS");
     uint32_t np = h.size(); if (np + ng + Engine::VMAX > e.maxctx) die("prompt + n_gen > max ctx");
-    double tp = now(); e.prefill(h.data(), np, 0); tp = now() - tp;
+    Engine* dm = nullptr;
+    if (spec >= 2) {
+      if (!getenv("OURS_DRAFT_MODEL")) die("spec 2/3 need OURS_DRAFT_MODEL");
+      dm = new Engine; dm->tuneDir = e.tuneDir; dm->load(getenv("OURS_DRAFT_MODEL"), e.maxctx); dm->pipelines(); dm->record();
+      if (dm->NV != e.NV) fprintf(stderr, "note: draft vocab %u, target %u\n", dm->NV, e.NV);
+    }
+    double tp = now(); e.prefill(h.data(), np, 0); if (dm) dm->prefill(h.data(), np, 0, false); tp = now() - tp;
+    uint32_t dpos = np;  // draft model: positions 0..dpos-1 of h are in its KV cache
     // Draft = the tokens that followed the most recent earlier occurrence of the longest matching suffix (n = nmax..nmin).
     auto lookup = [&](std::vector<int32_t>& d, uint32_t k) -> int {
       d.clear();
@@ -846,29 +907,55 @@ int main(int argc, char** argv) {
       }
       return 0;
     };
-    // Adaptive draft length: alpha[n] = running chance that a draft token from an n-token match is accepted (given the
-    // ones before it were); cost[T] = running wall time of a pass over T tokens. Pick the length with the best
-    // expected tokens per second; 0 = plain decode step. Skipped steps let alpha drift back up, so drafting is re-tried.
-    double alpha[8] = {0, 0.3, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VMAX + 1] = {0};
-    auto pick = [&](int n, uint32_t avail) -> uint32_t {
+    // Adaptive draft length: alpha[src] = running chance that a draft token is accepted given the ones before it were
+    // (src 2..4: n-gram match length, 1: draft model); cost[T] = running wall time of a verify pass over T tokens,
+    // dcost = per draft-model token. Pick the length with the best expected tokens per second (0 = plain decode step).
+    // A skipped source drifts back up, so it is re-tried now and then.
+    double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VMAX + 1] = {0}, dcost = 0;
+    auto pick = [&](int src, uint32_t avail, double per) -> uint32_t {
       if (!cost[1]) return std::min(avail, 1u);
-      uint32_t best = 0; double bestr = 1.0 / cost[1], e = 0, a = 1;
+      uint32_t best = 0; double bestr = 1.0 / cost[1], ex = 0, a = 1;
       for (uint32_t k = 1; k <= avail; k++) {
-        a *= alpha[n]; e += a;
-        double c = cost[k + 1] ? cost[k + 1] : cost[1] * (1 + 0.15 * k);
-        if ((1 + e) / c > bestr) { bestr = (1 + e) / c; best = k; }
+        a *= alpha[src]; ex += a;
+        double c = (cost[k + 1] ? cost[k + 1] : cost[1] * (1 + 0.15 * k)) + per * k;
+        if ((1 + ex) / c > bestr) { bestr = (1 + ex) / c; best = k; }
       }
       return best;
     };
     auto ema = [](double& v, double x, double w) { v = v ? v + w * (x - v) : x; };
-    int32_t tok = e.state[0]; uint32_t pos = np, made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0;
+    // Draft model: catch up on h[dpos..pos] (accepted tokens it has not seen, then tok), then k greedy tokens.
+    auto draft = [&](std::vector<int32_t>& d, uint32_t pos, uint32_t k) {
+      double t0 = now(); uint32_t m = pos + 1 - dpos; int32_t d1;
+      if (m == 1) { dm->feed(h[pos], pos); d1 = dm->state[0]; }
+      else if (m <= Engine::VMAX) d1 = dm->verify(&h[dpos], m, dpos)[m - 1];
+      else { dm->prefill(&h[dpos], m, dpos); d1 = dm->state[0]; }
+      d.assign(1, d1);
+      if (k > 1) { dm->feed(d1, pos + 1); if (k > 2) dm->steps(k - 2); for (uint32_t i = 2; i <= k; i++) d.push_back(dm->state[2 + pos + i]); }
+      dpos = pos + k;  // it has now seen h[..pos] and d1..d(k-1)
+      ema(dcost, (now() - t0) / k, 0.2);
+    };
+    int32_t tok = e.state[0];
+    if (spec) {  // calibrate pass costs before timing; the KV rows written at np.. are rewritten by real tokens before any read
+      std::vector<int32_t> cal(Engine::VMAX, tok);
+      for (int r = 0; r < 2; r++) {
+        double t1 = now(); e.feed(tok, np); cost[1] = now() - t1;
+        for (uint32_t T = 2; T <= kmax + 1; T++) { t1 = now(); e.verify(cal.data(), T, np); cost[T] = now() - t1; }
+        if (dm) { t1 = now(); dm->feed(tok, np); dm->steps(3); dcost = (now() - t1) / 4; }
+      }
+    }
+    uint32_t pos = np, made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0;
     std::vector<int32_t> d, in;
     double t = now();
     while (made < ng && !(stop_eos && tok == e.eos)) {
-      h.push_back(tok); made++;
+      h.push_back(tok); made++;  // h[pos] = tok
       if (made >= ng) break;
-      int n = spec ? lookup(d, std::min(kmax, ng - made)) : 0;
-      if (n) { uint32_t k = pick(n, d.size()); if (!k) alpha[n] += (0.5 - alpha[n]) * 0.03; d.resize(k); }
+      uint32_t avail = std::min(kmax, ng - made); int src = 0;
+      if (spec == 1 || spec == 3) { src = lookup(d, avail); if (src) { uint32_t k = pick(src, d.size(), 0); if (!k) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } d.resize(k); } }
+      if (!src && dm) {
+        uint32_t k = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02));
+        if (k) { draft(d, pos, k); src = 1; } else { alpha[1] += (0.7 - alpha[1]) * 0.03; d.clear(); }
+      }
+      if (!src) d.clear();
       steps++;
       double ts = now();
       if (d.empty()) { e.feed(tok, pos); pos++; tok = e.state[0]; ema(cost[1], now() - ts, 0.1); continue; }
@@ -877,11 +964,12 @@ int main(int argc, char** argv) {
       ema(cost[in.size()], now() - ts, 0.2);
       uint32_t a = 0; while (a < d.size() && o[a] == (uint32_t)d[a]) a++;
       // each draft token tried is one Bernoulli trial: accepted ones succeed, the first rejected one fails
-      for (uint32_t i = 0; i < std::min<uint32_t>(a + 1, d.size()); i++) alpha[n] += ((i < a ? 1.0 : 0.0) - alpha[n]) * 0.1;
+      for (uint32_t i = 0; i < std::min<uint32_t>(a + 1, d.size()); i++) alpha[src] += ((i < a ? 1.0 : 0.0) - alpha[src]) * 0.1;
       vsteps++; drafted += d.size(); accepted += a;
       for (uint32_t i = 0; i < a && made < ng; i++) { h.push_back(d[i]); made++; if (stop_eos && d[i] == e.eos) { tok = e.eos; break; } }
       if (tok == e.eos && stop_eos) break;
       pos += a + 1; tok = o[a];
+      if (dm) dpos = std::min(dpos, pos);  // draft KV past the accepted tokens holds rejected ones
     }
     double dt = now() - t;
     if (const char* of = getenv("OURS_OUT")) { FILE* f = fopen(of, "w"); for (size_t i = np; i < h.size(); i++) fprintf(f, "%d\n", h[i]); fclose(f); }
@@ -889,9 +977,10 @@ int main(int argc, char** argv) {
     printf("{\"n_prompt\": %u, \"n_gen\": %u, \"prefill_s\": %.4f, \"seconds\": %.4f, \"tok_s\": %.2f, \"steps\": %u, \"verify_steps\": %u, \"drafted\": %u, \"accepted\": %u}\n",
            np, made, tp, dt, (made - 1) / dt, steps, vsteps, drafted, accepted);
   } else if (cmd == "vbench") {  // ours vbench <model> <ctx>: time of one verify pass per token count (vs one decode step)
-    uint32_t np = atoi(argv[3]); std::vector<int32_t> toks(np + Engine::VMAX); for (uint32_t i = 0; i < toks.size(); i++) toks[i] = (i * 7919u + 13u) % (NV - 1000);
+    uint32_t np = atoi(argv[3]); std::vector<int32_t> toks(np + Engine::VMAX); for (uint32_t i = 0; i < toks.size(); i++) toks[i] = (i * 7919u + 13u) % (e.NV - 1000);
     e.prefill(toks.data(), np, 0);
-    for (uint32_t T = 1; T <= Engine::VMAX; T++) {
+    uint32_t only = argc > 4 ? atoi(argv[4]) : 0;  // ours vbench <model> <ctx> [T]: just this token count
+    for (uint32_t T = only ? only : 1; T <= (only ? only : Engine::VMAX); T++) {
       std::vector<double> ts;
       for (int r = 0; r < 12; r++) { double t = now(); if (T == 1) e.feed(toks[np], np); else e.verify(&toks[np], T, np); ts.push_back(now() - t); }
       std::sort(ts.begin(), ts.end());

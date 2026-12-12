@@ -1,0 +1,85 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#include "common.glsl"
+// Q3_K matvec on int8 input with dot4 (same launch parameters and modes as matvec_q4k).
+// Weights: a0 = q stream [row][block][2 units][3] uvec4: unit h = (hmask bytes 16h.., qs bytes 16h.. of half 0, of half 1),
+// a1 = header [row][block] uvec4 (d f16, then the 12 packed 6-bit scale bytes as in GGUF). w = d * (sc - 32) * (q3 - 4),
+// q3 = 2 low bits | high bit << 2. Group (n, j) of unit h = positions 128n + 32j + 16h .. +15, scale 8n + 2j + h.
+// a2/a3: second matrix (dual) a0/a1. a4 = input, a5 = norm weight, a6 = output, u0 = rows.
+layout(constant_id = 0) const uint WG = 256;
+layout(constant_id = 1) const uint K = 2560;
+#ifndef TPR
+#define TPR 16u
+#endif
+layout(constant_id = 3) const uint NR = 2;
+layout(constant_id = 4) const bool IN_NORM = false;
+layout(constant_id = 5) const bool DUAL = false;
+layout(constant_id = 6) const bool OUT_ADD = false;
+layout(constant_id = 8) const uint RB = 1;
+layout(constant_id = 7) const uint KS = 1;
+layout(constant_id = 9) const uint NC = 1;
+layout(constant_id = 10) const bool PRE = false;
+layout(local_size_x_id = 0) in;
+#define Q8
+#include "load_x.glsl"
+uint byte_at(uvec4 h, uint k) { return (h[1 + (k >> 2)] >> (8 * (k & 3))) & 0xFFu; }
+float scale3(uvec4 h, uint s) {  // GGUF Q3_K 6-bit scale s, minus 32
+  uint lo = (byte_at(h, s & 7u) >> (4 * (s >> 3))) & 0xFu, hi = (byte_at(h, 8 + (s & 3u)) >> (2 * (s >> 2))) & 3u;
+  return float(int(lo | (hi << 4)) - 32);
+}
+struct W3 { uvec4 q[8]; float s[8]; };  // group 4n + j: 16 values q3 in 0..7, d * scale
+W3 dec3(uvec4 A, uvec4 B, uvec4 C, uvec4 h, uint u) {
+  W3 w; float d = unpackHalf2x16(h.x).x;
+  for (uint n = 0; n < 2; n++) for (uint j = 0; j < 4; j++) {
+    w.q[4 * n + j] = (((n == 0 ? B : C) >> (2 * j)) & 0x03030303u) | (((A >> (4 * n + j)) & 0x01010101u) << 2);
+    w.s[4 * n + j] = d * scale3(h, 8 * n + 2 * j + u);
+  }
+  return w;
+}
+float apply3(W3 w, uint x4, uint col) {  // x4 = first word of unit's group (0, 0) in the slice
+  float tot = 0.0;
+  for (uint g = 0; g < 8; g++) {
+    uint xw = x4 + 32 * (g >> 2) + 8 * (g & 3u); uvec4 xv = xq4[(col * XW + xw) / 4];
+    int iq = 0;
+    for (uint c = 0; c < 4; c++) iq = dotPacked4x8AccSatEXT(int(w.q[g][c]), int(xv[c]), iq);
+    tot += w.s[g] * (xd[col * XD + xw / 8] * float(iq) - 4.0 * xs16[col * X16 + xw / 4]);
+  }
+  return tot;
+}
+
+void main() {
+  const uint slice = gl_WorkGroupID.x % KS, rb = gl_WorkGroupID.x / KS;
+  load_x(pc.a4, pc.a5, slice);
+  const uint NB = K / 256, CH = K / KS / 256 * 2, B0 = slice * (K / KS / 256);
+  uint tid = gl_LocalInvocationID.x, lane = tid % TPR;
+  for (uint rbi = 0; rbi < RB; rbi++) {
+    uint row0 = ((rb * RB + rbi) * (WG / TPR) + tid / TPR) * NR;
+    U4 Q = U4(pc.a0), H = U4(pc.a1), Q2 = U4(pc.a2), H2 = U4(pc.a3);
+    float acc[NR * NC], acc2[NR * NC];
+    for (uint r = 0; r < NR * NC; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
+    for (uint c = lane; c < CH; c += TPR) {
+      uint lb = c >> 1, b = B0 + lb, u = c & 1, x4 = (lb * 256 + 16 * u) / 4;
+      for (uint r = 0; r < NR; r++) {
+        uint blk = min(row0 + r, pc.u0 - 1u) * NB + b, qi = (blk * 2 + u) * 3;
+        W3 w = dec3(Q.v[qi], Q.v[qi + 1], Q.v[qi + 2], H.v[blk], u), w2;
+        if (DUAL) w2 = dec3(Q2.v[qi], Q2.v[qi + 1], Q2.v[qi + 2], H2.v[blk], u);
+        for (uint col = 0; col < NC; col++) {
+          acc[r * NC + col] += apply3(w, x4, col);
+          if (DUAL) acc2[r * NC + col] += apply3(w2, x4, col);
+        }
+      }
+    }
+    F32 O = F32(pc.a6);
+    for (uint r = 0; r < NR; r++) {
+      for (uint col = 0; col < NC; col++) {
+        float v = subgroupClusteredAdd(acc[r * NC + col], TPR);
+        if (DUAL) v = v / (1.0 + exp(-v)) * subgroupClusteredAdd(acc2[r * NC + col], TPR);
+        uint row = row0 + r, o = col * pc.u0 + row;
+        if (lane == 0 && row < pc.u0) {
+          if (KS > 1) O.v[slice * NC * pc.u0 + o] = v;
+          else O.v[o] = OUT_ADD ? O.v[o] + v : v;
+        }
+      }
+    }
+  }
+}
