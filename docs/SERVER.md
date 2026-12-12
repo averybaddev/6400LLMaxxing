@@ -15,8 +15,8 @@ OURS_CTX=4096 build/native/engines/ours/ours-server serve <model.gguf> [--port 8
   the previous one (multi-turn chats only prefill the new turn), reported as `usage.prompt_tokens_details.cached_tokens`.
 
 Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`.
-Request fields: `messages` / `prompt`, `max_tokens` (or `max_completion_tokens`), `temperature` (0 = greedy with
-speculation; > 0 sampled, no speculation), `top_p`, `top_k`, `seed`, `stop` (string or list), `stream`,
+Request fields: `messages` / `prompt`, `max_tokens` (or `max_completion_tokens`), `temperature` (0 = greedy; > 0 sampled;
+both use speculative decoding, exact for sampling), `top_p`, `top_k`, `seed`, `stop` (string or list), `stream`,
 `stream_options.include_usage`. Responses carry OpenAI `usage` plus llama.cpp-style `timings`
 (`prompt_ms`, `predicted_per_second`, `draft_n`, `draft_n_accepted`).
 

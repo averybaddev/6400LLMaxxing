@@ -1,0 +1,20 @@
+{
+ "engine": "llamacpp",
+ "config": "draft",
+ "prompt": "story",
+ "rep": 2,
+ "tok_s": 31.00831829996258,
+ "n_gen": 512,
+ "drafted": 766,
+ "accepted": 255,
+ "cooldown_s": 8.0,
+ "gpu": {
+  "power_w_mean": 39.24242424242424,
+  "sclk_mhz_mean": 2270.309090909091,
+  "sclk_mhz_min": 2110,
+  "edge_c_max": 56.0,
+  "junction_c_max": 68.0,
+  "vram_used_mib_peak": 3776,
+  "n_busy_samples": 165
+ }
+}

@@ -45,6 +45,21 @@ Drafts are kept only where they equal the model's own greedy choice, so output e
 near-ties). The policy tracks acceptance per draft source and the measured cost of each verify size, and drafts only when
 that pays: text that drafts badly runs at plain speed instead of slower (llama.cpp's draft model costs 31% on the story).
 
+### Speculative decoding with sampling (extra, after the report: temperature 0.7, top_p 0.9, 512 tokens, 3 runs)
+Drafts are deterministic proposals, so a draft token x is accepted with probability p(x) and a rejection draws from p
+without x: the output has exactly the sampler's distribution (`ours samptest` checks the rule). llama.cpp with top_k 0,
+min_p 0, same seeds. tok/s, median:
+
+| | code_edit | summarize | story |
+|---|---|---|---|
+| llama.cpp plain | 37.92 | 39.71 | 40.29 |
+| llama.cpp ngram-simple | 164.19 | 49.78 | 40.25 |
+| llama.cpp draft (0.6B) | 54.52 | 45.32 | 28.90 |
+| ours plain | 42.05 | 43.71 | 43.21 |
+| ours n-gram | **191.65** | 80.09 | 43.28 |
+| ours draft (0.6B) | 92.60 | 71.41 | **50.37** |
+| ours n-gram + draft | 189.82 | **83.11** | 49.50 |
+
 ### Server (`ours-server` vs `llama-server`, OpenAI chat API, 4-turn chat with a document in turn 1, streamed)
 | | cold start | time to first token, turn 1 / 2 / 3 / 4 | decode tok/s per turn |
 |---|---|---|---|
@@ -98,5 +113,4 @@ paths (`tools/check_all.sh`: decode, prefill, verify 4/8, int8 KV; top-1 97-100%
   `tools/check_all.sh` (now also int8-KV decode and 2-token verify).
 - Qwen3.5 hybrid (linear attention) models such as Bonsai-27B are not supported yet.
 - ROCm/HIP comparison (planned for after Vulkan): not done.
-- Sampling with speculation (rejection sampling); today temperature > 0 decodes without drafts.
 - Q5_K and IQ formats are not supported (Q3_K_M mixes in Q5_K).

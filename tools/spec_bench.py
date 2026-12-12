@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Speculative-decoding benchmark (Step 4): greedy generation on real prompts (token-id files in tools/prompts),
+"""Speculative-decoding benchmark (Step 4): greedy (or, with --temp, sampled: top_p 0.9, seed = rep + 1) generation on real prompts (token-id files in tools/prompts),
 our engine (`ours gen`, spec modes) against llama-server (its speculative types), same tokens, 5 reps, cooldown first.
 
   tools/spec_bench.py --model M.gguf --draft D.gguf --session NAME [--prompts code_edit,summarize,story] [--n 512]
@@ -25,6 +25,7 @@ def llama_configs(draft):
 
 def run_ours(a, cfg, prompt, rep, out):
     env = dict(os.environ, OURS_CTX="3072", OURS_DRAFT_MODEL=a.draft)
+    if a.temp: env.update(OURS_TEMP=str(a.temp), OURS_TOP_P="0.9", OURS_SEED=str(rep + 1))
     s = Sampler(); s.start()
     p = subprocess.run([str(OURS), "gen", a.model, str(ROOT / f"tools/prompts/{prompt}.tok"), str(a.n), *cfg], capture_output=True, text=True, env=env)
     s.stop.set(); s.join()
@@ -48,8 +49,9 @@ class Server:
             time.sleep(0.5)
         raise RuntimeError("llama-server did not start")
 
-    def gen(self, toks, n):
-        body = json.dumps({"prompt": toks, "n_predict": n, "temperature": 0, "top_k": 1, "cache_prompt": False}).encode()
+    def gen(self, toks, n, temp=0, seed=1):
+        smp = {"temperature": temp, "top_p": 0.9, "top_k": 0, "min_p": 0, "seed": seed} if temp else {"temperature": 0, "top_k": 1}
+        body = json.dumps({"prompt": toks, "n_predict": n, "cache_prompt": False, **smp}).encode()
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/completion", body, {"Content-Type": "application/json"})
         return json.load(urllib.request.urlopen(req, timeout=600))
 
@@ -63,6 +65,7 @@ def main():
     ap.add_argument("--prompts", default="code_edit,summarize,story"); ap.add_argument("--n", type=int, default=512)
     ap.add_argument("--reps", type=int, default=5); ap.add_argument("--engines", default="ours,llamacpp")
     ap.add_argument("--configs", help="only these config names (comma-separated)")
+    ap.add_argument("--temp", type=float, default=0, help="> 0: sampled generation")
     a = ap.parse_args()
     out = ROOT / "results/raw" / a.session; out.mkdir(parents=True, exist_ok=True)
     state = system_state(); (out / "system.json").write_text(json.dumps(state, indent=1))
@@ -91,7 +94,7 @@ def main():
                     try:
                         srv.gen(toks[:16], 8)  # warm-up (an unrelated short request)
                         w = cooldown(start_c)
-                        s = Sampler(); s.start(); j = srv.gen(toks, a.n); s.stop.set(); s.join()
+                        s = Sampler(); s.start(); j = srv.gen(toks, a.n, a.temp, rep + 1); s.stop.set(); s.join()
                         t = j["timings"]
                         r = {"engine": "llamacpp", "config": cname, "prompt": pr, "rep": rep, "tok_s": t["predicted_per_second"],
                              "n_gen": t["predicted_n"], "drafted": t.get("draft_n", 0), "accepted": t.get("draft_n_accepted", 0),

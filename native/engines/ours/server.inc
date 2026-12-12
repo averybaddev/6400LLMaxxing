@@ -3,7 +3,7 @@
 //   ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--spec 0-3] [--draft D.gguf] [--alias name]
 //   (--spec default: 1 n-gram, or 3 n-gram + draft model when --draft is given)
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions (stream or not).
-// temperature 0 (default): greedy with speculative decoding; > 0: sampled (temperature, top_k, top_p, seed), no drafts.
+// temperature 0 (default): greedy; > 0: sampled (temperature, top_k, top_p, seed). Speculative decoding in both.
 // One generation at a time; consecutive requests reuse the KV cache for their common prefix.
 #include "httplib.h"
 #include <nlohmann/json.hpp>
@@ -128,7 +128,8 @@ static int serve(Engine& e, int argc, char** argv) {
         if (ok) { std::string d = pend.substr(0, ok); pend.erase(0, ok); all += d; if (!out(d)) alive = false; }
         return finish != "stop" && alive;
       };
-      st = temp > 0 ? G.generate_sampled(prompt, maxt, temp, top_p, top_k, seed, emit) : G.generate(prompt, maxt, emit);
+      Sampler smp(temp, top_p, top_k, seed);
+      st = G.generate(prompt, maxt, emit, temp > 0 ? &smp : nullptr);
       if (alive && !pend.empty()) { all += pend; out(pend); }
     };
     auto usage = [=](const Generator::Stats& st) {

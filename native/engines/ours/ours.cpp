@@ -730,6 +730,33 @@ static void init_vulkan() {
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+// Sampling (temperature > 0): temperature, then top-k, then top-p, on the CPU from a row of logits.
+struct Sampler {
+  float temp = 0, top_p = 1; uint32_t top_k = 0; std::mt19937_64 rng;
+  std::vector<std::pair<double, int32_t>> cand;  // (probability, token) of the kept set, highest first
+  Sampler(float t, float p, uint32_t k, uint64_t seed) : temp(t), top_p(p), top_k(k), rng(seed) {}
+  void dist(const float* lo, uint32_t nv) {
+    cand.clear(); float mx = -1e30f;
+    for (uint32_t v = 0; v < nv; v++) mx = std::max(mx, lo[v]);
+    for (uint32_t v = 0; v < nv; v++) if (lo[v] > mx - 30.0f * temp) cand.push_back({(lo[v] - mx) / temp, (int32_t)v});  // the rest is < e^-30
+    uint32_t k = top_k ? std::min<uint32_t>(top_k, cand.size()) : cand.size();
+    std::partial_sort(cand.begin(), cand.begin() + k, cand.end(), [](auto& a, auto& b) { return a.first > b.first; }); cand.resize(k);
+    double z = 0; for (auto& c : cand) z += c.first = exp(c.first);
+    double acc = 0; size_t keep = cand.size();
+    for (size_t i = 0; i < cand.size(); i++) { acc += cand[i].first / z; if (acc >= top_p) { keep = i + 1; break; } }
+    cand.resize(keep); double z2 = 0; for (auto& c : cand) z2 += c.first;
+    for (auto& c : cand) c.first /= z2;
+  }
+  double uni() { return std::uniform_real_distribution<double>(0, 1)(rng); }
+  double prob(int32_t x) const { for (auto& c : cand) if (c.second == x) return c.first; return 0; }
+  int32_t draw(int32_t excl = -1) {  // from the kept set, excluding excl (renormalized)
+    double z = 0; for (auto& c : cand) if (c.second != excl) z += c.first;
+    double r = uni() * z, a = 0; int32_t last = cand[0].second;
+    for (auto& c : cand) if (c.second != excl) { a += c.first; last = c.second; if (r <= a) return c.second; }
+    return last;
+  }
+};
+
 // Greedy generation with speculative decoding (Step 4). spec 0: plain; 1: n-gram prompt lookup; 2: draft model;
 // 3: n-gram when it matches, else draft model. Keeps the token history between calls, so a new prompt that shares a
 // prefix with the last conversation only prefills the new part (prompt cache). OURS_DRAFT = max draft tokens (default 7).
@@ -797,8 +824,10 @@ struct Generator {
       if (dm) { t1 = now(); dm->feed(tok, pos); dm->steps(3); dcost = (now() - t1) / 4; }
     }
   }
-  // Generates up to n tokens after prompt; emit(token) gets each one (false: stop after it). Greedy.
-  template <class Emit> Stats generate(const std::vector<int32_t>& prompt, uint32_t n, Emit emit) {
+  // Generates up to n tokens after prompt; emit(token) gets each one (false: stop after it). Greedy, or sampled with sp.
+  // Sampled speculation: drafts are deterministic proposals (n-gram match, draft model's greedy pick), so draft token x
+  // is accepted with probability p(x), and on rejection the token is drawn from p without x: exactly p's distribution.
+  template <class Emit> Stats generate(const std::vector<int32_t>& prompt, uint32_t n, Emit emit, Sampler* sp = nullptr) {
     Stats st; uint32_t np = prompt.size();
     if (!np || np + n + Engine::VMAX > e.maxctx) die("prompt empty or longer than the context");
     uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;  // reuse the KV cache for the common prefix
@@ -809,7 +838,8 @@ struct Generator {
     // on its first draft, after the first token is out
     if (dm && !lazy_draft) { dm->prefill(h.data() + dpos, np - dpos, dpos, false); dpos = np; }
     st.prefill_s = now() - tp;
-    int32_t tok = e.state[0]; uint32_t pos = np;
+    auto draw = [&](const float* lo) { sp->dist(lo, e.NV); return sp->draw(); };
+    int32_t tok = sp ? draw(e.logits_now()) : (int32_t)e.state[0]; uint32_t pos = np;
     if (spec && !cost[1]) calibrate(tok, pos);
     std::vector<int32_t> d, in;
     double t = now(); bool go = true;
@@ -827,58 +857,29 @@ struct Generator {
       if (!src) d.clear();
       st.steps++;
       double ts = now();
-      if (d.empty()) { e.feed(tok, pos); pos++; tok = e.state[0]; ema(cost[1], now() - ts, 0.1); continue; }
+      if (d.empty()) { e.feed(tok, pos); pos++; tok = sp ? draw(e.logits_now()) : (int32_t)e.state[0]; ema(cost[1], now() - ts, 0.1); continue; }
       in.assign(1, tok); in.insert(in.end(), d.begin(), d.end());
       const uint32_t* o = e.verify(in.data(), in.size(), pos);
+      uint32_t a = 0; int32_t next;
+      if (!sp) { while (a < d.size() && o[a] == (uint32_t)d[a]) a++; next = o[a]; }
+      else {
+        const float* L = e.verify_logits(in.size()); next = -1;
+        for (; a < d.size(); a++) {
+          sp->dist(L + (size_t)a * e.NV, e.NV);
+          if (sp->uni() >= sp->prob(d[a])) { next = sp->draw(d[a]); break; }
+        }
+        if (next < 0) next = draw(L + (size_t)a * e.NV);
+      }
       ema(cost[in.size()], now() - ts, 0.2);
-      uint32_t a = 0; while (a < d.size() && o[a] == (uint32_t)d[a]) a++;
-      if (getenv("OURS_SPECDBG")) { fprintf(stderr, "pos %u src %d dpos %u:", pos, src, dpos); for (size_t i = 0; i < d.size(); i++) fprintf(stderr, " %d/%u", d[i], o[i]); fprintf(stderr, " -> %u\n", a); }
+      if (getenv("OURS_SPECDBG")) { fprintf(stderr, "pos %u src %d dpos %u:", pos, src, dpos); for (size_t i = 0; i < d.size(); i++) fprintf(stderr, " %d/%u", d[i], o[i]); if (sp) fprintf(stderr, " (sampled)"); fprintf(stderr, " -> %u\n", a); }
       // each draft token tried is one Bernoulli trial: accepted ones succeed, the first rejected one fails
       for (uint32_t i = 0; i < std::min<uint32_t>(a + 1, d.size()); i++) alpha[src] += ((i < a ? 1.0 : 0.0) - alpha[src]) * 0.1;
       st.vsteps++; st.drafted += d.size(); st.accepted += a;
       uint32_t base = pos;
       for (uint32_t i = 0; i < a && go && st.made < n; i++) { h.push_back(d[i]); st.made++; kvn = base + 1 + i; go = emit(d[i]); }
       if (!go || st.made >= n) { kvn = std::min<uint32_t>(kvn + 1, base + a + 1); break; }  // KV holds the accepted drafts too
-      pos += a + 1; tok = o[a];
+      pos += a + 1; tok = next;
       if (dm) dpos = std::min(dpos, pos);  // draft KV past the accepted tokens holds rejected ones
-    }
-    st.decode_s = now() - t;
-    return st;
-  }
-  // Sampled generation (temperature > 0): temperature, then top-k, then top-p, on the CPU from the step's logits.
-  // No speculation (drafts would need rejection sampling).
-  template <class Emit> Stats generate_sampled(const std::vector<int32_t>& prompt, uint32_t n, float temp, float top_p, uint32_t top_k, uint64_t seed, Emit emit) {
-    Stats st; uint32_t np = prompt.size();
-    if (!np || np + n + Engine::VMAX > e.maxctx) die("prompt empty or longer than the context");
-    uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;
-    st.cached = c; h.assign(prompt.begin(), prompt.end());
-    double tp = now(); e.prefill(h.data() + c, np - c, c);
-    if (dm) dpos = std::min(dpos, c);
-    // eager: the draft model's KV joins the prompt now (counted as prefill, as llama.cpp does); lazy (server): it catches up
-    // on its first draft, after the first token is out
-    if (dm && !lazy_draft) { dm->prefill(h.data() + dpos, np - dpos, dpos, false); dpos = np; }
-    st.prefill_s = now() - tp;
-    std::mt19937_64 rng(seed); std::vector<std::pair<float, int32_t>> cand;
-    auto sample = [&](const float* lo) {
-      cand.clear(); float mx = -1e30f;
-      for (uint32_t v = 0; v < e.NV; v++) mx = std::max(mx, lo[v]);
-      for (uint32_t v = 0; v < e.NV; v++) if (lo[v] > mx - 30.0f * temp) cand.push_back({(lo[v] - mx) / temp, (int32_t)v});  // the rest is < e^-30
-      uint32_t k = top_k ? std::min<uint32_t>(top_k, cand.size()) : cand.size();
-      std::partial_sort(cand.begin(), cand.begin() + k, cand.end(), [](auto& a, auto& b) { return a.first > b.first; }); cand.resize(k);
-      double z = 0; for (auto& c2 : cand) z += exp(c2.first);
-      double acc = 0; size_t keep = cand.size();
-      for (size_t i = 0; i < cand.size(); i++) { acc += exp(cand[i].first) / z; if (acc >= top_p) { keep = i + 1; break; } }
-      double z2 = 0; for (size_t i = 0; i < keep; i++) z2 += exp(cand[i].first);
-      double r = std::uniform_real_distribution<double>(0, z2)(rng), a = 0;
-      for (size_t i = 0; i < keep; i++) { a += exp(cand[i].first); if (r <= a) return cand[i].second; }
-      return cand[keep - 1].second;
-    };
-    int32_t tok = sample(e.logits_now()); uint32_t pos = np;
-    double t = now();
-    while (st.made < n) {
-      h.push_back(tok); st.made++; kvn = pos;
-      if (!emit(tok) || st.made >= n) break;
-      st.steps++; e.feed(tok, pos); pos++; tok = sample(e.logits_now());
     }
     st.decode_s = now() - t;
     return st;
@@ -889,7 +890,25 @@ struct Generator {
 #include "server.inc"
 #endif
 
+// ours samptest: the speculative accept/reject rule reproduces the sampler's distribution (no GPU, no model).
+static int samptest() {
+  const uint32_t NV = 50; std::vector<float> lo(NV); std::mt19937 g(7);
+  for (auto& v : lo) v = std::normal_distribution<float>(0, 0.7f)(g);
+  Sampler s(1.0f, 0.9f, 20, 3); s.dist(lo.data(), NV);
+  std::vector<double> p(NV, 0), cnt(NV, 0); for (auto& c : s.cand) p[c.second] = c.first;
+  const int N = 400000; int32_t drafts[3] = {s.cand[0].second, s.cand.back().second, (int32_t)NV};  // likely, unlikely, outside the kept set
+  double worst = 0;
+  for (int32_t x : drafts) {
+    std::fill(cnt.begin(), cnt.end(), 0);
+    for (int i = 0; i < N; i++) cnt[s.uni() < s.prob(x) ? x : s.draw(x)]++;
+    for (uint32_t v = 0; v < NV; v++) worst = std::max(worst, fabs(cnt[v] / N - p[v]));
+  }
+  printf("samptest: kept %zu tokens, worst |empirical - p| = %.4f\n", s.cand.size(), worst);
+  return worst < 0.005 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "samptest") return samptest();
   if (argc < 3 || (argc < 4 && std::string(argv[1]) != "serve")) die("usage: ours check <model> <ref.bin> | ours bench <model> <n_prompt> <n_gen> | ours gen ... | ours-server serve <model> [options]");
   std::string exe = argv[0]; spvDir = exe.substr(0, exe.rfind('/') + 1) + "shaders";
   std::string cmd = argv[1];
@@ -1070,14 +1089,17 @@ int main(int argc, char** argv) {
     std::sort(ts.begin(), ts.end()); double dt = ts[ts.size() / 2];
     printf("{\"n_prompt\": %u, \"seconds\": %.4f, \"tok_s\": %.2f, \"next_token\": %u}\n", np, dt, np / dt, e.state[0]);
     if (!e.pfprof.empty()) { double tot = 0; for (auto& [k, v] : e.pfprof) tot += v; for (auto& [k, v] : e.pfprof) fprintf(stderr, "%-40s %9.2f ms  %5.1f%%\n", k.c_str(), v / (reps + 1), 100 * v / tot); }
-  } else if (cmd == "gen") {  // ours gen <model> <prompt.tok> <n_gen> [spec]: greedy generation from a token-id file.
+  } else if (cmd == "gen") {  // ours gen <model> <prompt.tok> <n_gen> [spec]: generation from a token-id file.
     // spec 1: n-gram prompt-lookup drafts; 2: draft model (OURS_DRAFT_MODEL); 3: n-gram when it matches, else draft model.
     std::vector<int32_t> prompt; { FILE* f = fopen(argv[3], "r"); if (!f) die("no prompt file"); int t; while (fscanf(f, "%d", &t) == 1) prompt.push_back(t); fclose(f); }
     uint32_t ng = atoi(argv[4]), spec = argc > 5 ? atoi(argv[5]) : 0;
     if (prompt.size() + ng + Engine::VMAX > e.maxctx) die("prompt + n_gen > max ctx");
     Generator G(e, spec, getenv("OURS_DRAFT_MODEL"));
     std::vector<int32_t> out;
-    auto st = G.generate(prompt, ng, [&](int32_t t) { out.push_back(t); return !(getenv("OURS_NO_EOS") == nullptr && t == e.eos); });
+    // OURS_TEMP > 0: sampled (OURS_TOP_P, OURS_TOP_K, OURS_SEED)
+    float temp = getenv("OURS_TEMP") ? atof(getenv("OURS_TEMP")) : 0;
+    Sampler smp(temp, getenv("OURS_TOP_P") ? atof(getenv("OURS_TOP_P")) : 1.0f, getenv("OURS_TOP_K") ? atoi(getenv("OURS_TOP_K")) : 0, getenv("OURS_SEED") ? atoll(getenv("OURS_SEED")) : 1);
+    auto st = G.generate(prompt, ng, [&](int32_t t) { out.push_back(t); return !(getenv("OURS_NO_EOS") == nullptr && t == e.eos); }, temp > 0 ? &smp : nullptr);
     if (const char* of = getenv("OURS_OUT")) { FILE* f = fopen(of, "w"); for (int32_t t : out) fprintf(f, "%d\n", t); fclose(f); }
     // tok_s: tokens made after the prefill's own first token, over the decode time
     printf("{\"n_prompt\": %zu, \"n_gen\": %u, \"prefill_s\": %.4f, \"seconds\": %.4f, \"tok_s\": %.2f, \"steps\": %u, \"verify_steps\": %u, \"drafted\": %u, \"accepted\": %u}\n",
