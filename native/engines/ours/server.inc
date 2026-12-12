@@ -1,0 +1,178 @@
+// OpenAI-compatible HTTP server on our engine (Step 5). Built into ours-server only (OURS_SERVER), included by ours.cpp.
+// Tokenizer and chat template come from libllama (vocabulary only, no weights); HTTP is cpp-httplib, JSON nlohmann.
+//   ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--spec 0-3] [--draft D.gguf] [--alias name]
+// Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions (stream or not).
+// temperature 0 (default): greedy with speculative decoding; > 0: sampled (temperature, top_k, top_p, seed), no drafts.
+// One generation at a time; consecutive requests reuse the KV cache for their common prefix.
+#include "httplib.h"
+#include <nlohmann/json.hpp>
+#include "llama.h"
+#include <mutex>
+using json = nlohmann::json;
+
+struct Vocab {
+  llama_model* m = nullptr; const llama_vocab* v = nullptr; std::string tmpl;
+  explicit Vocab(const char* path) {
+    llama_backend_init();
+    llama_model_params p = llama_model_default_params(); p.vocab_only = true;
+    m = llama_model_load_from_file(path, p); if (!m) die("tokenizer: cannot load vocabulary");
+    v = llama_model_get_vocab(m);
+    const char* t = llama_model_chat_template(m, nullptr); tmpl = t ? t : "chatml";
+  }
+  std::vector<int32_t> tokenize(const std::string& s) {
+    int n = -llama_tokenize(v, s.data(), s.size(), nullptr, 0, true, true);
+    std::vector<int32_t> t(std::max(n, 0));
+    if (n > 0 && llama_tokenize(v, s.data(), s.size(), t.data(), n, true, true) != n) die("tokenize failed");
+    return t;
+  }
+  std::string piece(int32_t t) {
+    char buf[256]; int n = llama_token_to_piece(v, t, buf, sizeof buf, 0, false);
+    return n > 0 ? std::string(buf, n) : std::string();
+  }
+  std::string chat(const json& msgs) {  // throws on bad input (caught -> 400)
+    std::vector<std::string> roles, texts;
+    for (auto& mm : msgs) {
+      roles.push_back(mm.at("role").get<std::string>());
+      const json& c = mm.at("content"); std::string t;
+      if (c.is_string()) t = c.get<std::string>();
+      else if (c.is_array()) { for (auto& part : c) if (part.value("type", "") == "text") t += part.value("text", ""); }
+      else if (!c.is_null()) throw std::runtime_error("content must be a string or an array of parts");
+      texts.push_back(t);
+    }
+    std::vector<llama_chat_message> cm;
+    for (size_t i = 0; i < roles.size(); i++) cm.push_back({roles[i].c_str(), texts[i].c_str()});
+    int n = llama_chat_apply_template(tmpl.c_str(), cm.data(), cm.size(), true, nullptr, 0);
+    if (n < 0) throw std::runtime_error("chat template not supported");
+    std::string out(n, '\0'); llama_chat_apply_template(tmpl.c_str(), cm.data(), cm.size(), true, out.data(), n);
+    return out;
+  }
+  bool eog(int32_t t) { return llama_vocab_is_eog(v, t); }
+};
+
+// Length of the longest prefix of s that ends on a whole UTF-8 character (a token can end mid-character).
+static size_t utf8_whole(const std::string& s) {
+  size_t n = s.size(), i = n;
+  for (int back = 0; back < 4 && i > 0; back++) {
+    unsigned char c = s[--i];
+    if ((c & 0xC0) == 0x80) continue;  // continuation byte: keep looking for the lead byte
+    size_t need = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
+    return i + need <= n ? n : i;
+  }
+  return n;
+}
+
+static int serve(Engine& e, int argc, char** argv) {
+  std::string host = "127.0.0.1", alias = e.name, draft; int port = 8090; uint32_t spec = 1;
+  for (int i = 3; i + 1 < argc; i += 2) {
+    std::string k = argv[i], v = argv[i + 1];
+    if (k == "--host") host = v; else if (k == "--port") port = atoi(v.c_str()); else if (k == "--spec") spec = atoi(v.c_str());
+    else if (k == "--draft") draft = v; else if (k == "--alias") alias = v; else die(("unknown option " + k).c_str());
+  }
+  if (spec >= 2 && draft.empty()) die("--spec 2/3 need --draft");
+  Vocab vocab(argv[2]);
+  Generator G(e, spec, draft.empty() ? nullptr : draft.c_str());
+  std::mutex mu;  // one generation at a time (one GPU, one KV cache)
+  httplib::Server srv;
+
+  srv.Get("/health", [](const httplib::Request&, httplib::Response& res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
+  srv.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
+    json j = {{"object", "list"}, {"data", json::array({{{"id", alias}, {"object", "model"}, {"created", (long)time(nullptr)}, {"owned_by", "ours"}}})}};
+    res.set_content(j.dump(), "application/json");
+  });
+
+  auto handle = [&](const httplib::Request& req, httplib::Response& res, bool chat) {
+    auto fail = [&](int code, const std::string& msg) {
+      res.status = code; res.set_content(json{{"error", {{"message", msg}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+    };
+    json body; std::string text;
+    try {
+      body = json::parse(req.body);
+      text = chat ? vocab.chat(body.at("messages")) : body.at("prompt").get<std::string>();
+    } catch (const std::exception& ex) { return fail(400, std::string("bad request: ") + ex.what()); }
+    std::vector<int32_t> prompt = vocab.tokenize(text);
+    uint32_t room = e.maxctx > prompt.size() + Engine::VMAX ? e.maxctx - prompt.size() - Engine::VMAX : 0;
+    if (prompt.empty() || room == 0) return fail(400, "prompt is empty or does not fit the context (" + std::to_string(e.maxctx) + " tokens)");
+    uint32_t maxt = room;
+    try {
+      json mt = body.contains("max_completion_tokens") ? body["max_completion_tokens"] : body.value("max_tokens", json());
+      if (mt.is_number_integer()) { long v = mt.get<long>(); if (v < 1) return fail(400, "max_tokens must be >= 1"); maxt = std::min<long>(v, room); }
+    } catch (...) { return fail(400, "bad max_tokens"); }
+    float temp = body.value("temperature", 0.0), top_p = body.value("top_p", 1.0); uint32_t top_k = body.value("top_k", 0);
+    uint64_t seed = body.value("seed", (uint64_t)std::random_device{}());
+    if (temp < 0 || temp > 5 || top_p <= 0 || top_p > 1) return fail(400, "temperature must be 0-5 and top_p in (0, 1]");
+    std::vector<std::string> stops;
+    if (body.contains("stop")) {
+      if (body["stop"].is_string()) stops.push_back(body["stop"]);
+      else if (body["stop"].is_array()) for (auto& x : body["stop"]) if (x.is_string() && !x.get<std::string>().empty()) stops.push_back(x);
+    }
+    bool stream = body.value("stream", false), usage_chunk = stream && body.value("stream_options", json::object()).value("include_usage", false);
+    std::string id = (chat ? "chatcmpl-" : "cmpl-") + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    long created = time(nullptr);
+
+    // Runs the generation; out(delta) gets text pieces as they become final (false = client gone).
+    // the stream provider runs after this handler returns: request state is copied, only server-lifetime objects are referenced
+    auto run = [=, &mu, &G, &vocab](const std::function<bool(const std::string&)>& out, std::string& all, std::string& finish, Generator::Stats& st) {
+      std::lock_guard<std::mutex> lk(mu);
+      std::string pend; size_t hold = 0; for (auto& s2 : stops) hold = std::max(hold, s2.size() - 1);
+      finish = "length"; bool alive = true;
+      auto emit = [&](int32_t t) {
+        if (vocab.eog(t)) { finish = "stop"; return false; }
+        pend += vocab.piece(t);
+        for (auto& s2 : stops) { size_t f = pend.find(s2); if (f != std::string::npos) { pend.resize(f); finish = "stop"; } }
+        size_t ok = utf8_whole(pend);
+        if (finish != "stop") ok = ok > hold ? utf8_whole(pend.substr(0, ok - hold)) : 0;  // keep a possible stop-string start
+        if (ok) { std::string d = pend.substr(0, ok); pend.erase(0, ok); all += d; if (!out(d)) alive = false; }
+        return finish != "stop" && alive;
+      };
+      st = temp > 0 ? G.generate_sampled(prompt, maxt, temp, top_p, top_k, seed, emit) : G.generate(prompt, maxt, emit);
+      if (alive && !pend.empty()) { all += pend; out(pend); }
+    };
+    auto usage = [=](const Generator::Stats& st) {
+      return json{{"prompt_tokens", prompt.size()}, {"completion_tokens", st.made}, {"total_tokens", prompt.size() + st.made},
+                  {"prompt_tokens_details", {{"cached_tokens", st.cached}}}};
+    };
+    auto timings = [=](const Generator::Stats& st) {
+      return json{{"prompt_n", prompt.size() - st.cached}, {"prompt_ms", st.prefill_s * 1e3}, {"predicted_n", st.made},
+                  {"predicted_ms", st.decode_s * 1e3}, {"predicted_per_second", st.made > 1 ? (st.made - 1) / st.decode_s : 0.0},
+                  {"draft_n", st.drafted}, {"draft_n_accepted", st.accepted}};
+    };
+    auto chunk = [=](const json& delta, const json& fin) {
+      json c = {{"id", id}, {"object", chat ? "chat.completion.chunk" : "text_completion"}, {"created", created}, {"model", alias}};
+      c["choices"] = json::array({chat ? json{{"index", 0}, {"delta", delta}, {"finish_reason", fin}}
+                                       : json{{"index", 0}, {"text", delta.value("content", "")}, {"finish_reason", fin}}});
+      return "data: " + c.dump() + "\n\n";
+    };
+
+    if (!stream) {
+      std::string all, finish; Generator::Stats st;
+      run([](const std::string&) { return true; }, all, finish, st);
+      json j = {{"id", id}, {"object", chat ? "chat.completion" : "text_completion"}, {"created", created}, {"model", alias},
+                {"usage", usage(st)}, {"timings", timings(st)}};
+      j["choices"] = json::array({chat ? json{{"index", 0}, {"message", {{"role", "assistant"}, {"content", all}}}, {"finish_reason", finish}}
+                                       : json{{"index", 0}, {"text", all}, {"finish_reason", finish}}});
+      res.set_content(j.dump(), "application/json");
+      return;
+    }
+    res.set_header("Cache-Control", "no-cache");
+    res.set_chunked_content_provider("text/event-stream", [=](size_t, httplib::DataSink& sink) {
+      auto send = [&](const std::string& s2) { return sink.write(s2.data(), s2.size()); };
+      if (chat && !send(chunk({{"role", "assistant"}, {"content", ""}}, nullptr))) { sink.done(); return true; }
+      std::string all, finish; Generator::Stats st;
+      run([&](const std::string& d) { return send(chunk({{"content", d}}, nullptr)); }, all, finish, st);
+      send(chunk(json::object(), finish));
+      if (usage_chunk) {
+        json u = {{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", alias}, {"choices", json::array()},
+                  {"usage", usage(st)}, {"timings", timings(st)}};
+        send("data: " + u.dump() + "\n\n");
+      }
+      send("data: [DONE]\n\n"); sink.done();
+      return true;
+    });
+  };
+  srv.Post("/v1/chat/completions", [&](const httplib::Request& q, httplib::Response& r) { handle(q, r, true); });
+  srv.Post("/v1/completions", [&](const httplib::Request& q, httplib::Response& r) { handle(q, r, false); });
+  srv.set_payload_max_length(8 << 20);
+  fprintf(stderr, "listening on http://%s:%d (model %s, spec %u, ctx %u)\n", host.c_str(), port, alias.c_str(), spec, e.maxctx);
+  if (!srv.listen(host, port)) die("cannot listen");
+  return 0;
+}

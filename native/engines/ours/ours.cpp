@@ -15,6 +15,7 @@
 #include <fstream>
 #include <algorithm>
 #include <map>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -491,6 +492,10 @@ struct Engine {
     PC p{}; p.a[0] = m.a0; p.a[1] = m.a1; p.a[2] = m.a2; p.a[3] = PQ8; p.a[4] = PD8; p.a[5] = PS8; p.a[6] = out; p.u0 = m.rows; p.u1 = T; p.u2 = ldo;
     dispatch(gk(m, add), (m.rows + 16 * gtm - 1) / (16 * gtm), p, (T + 16 * gtn - 1) / (16 * gtn));
   }
+  void to_transfer() {  // shader writes -> transfer reads (copies of results)
+    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+  }
   void set_state(const uint32_t* w, uint32_t word, uint32_t n) {  // GPU-side update of state words (see feed())
     VkMemoryBarrier wb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &wb, 0, nullptr, 0, nullptr);
@@ -671,11 +676,17 @@ struct Engine {
     return vout;
   }
   VkCommandPool vpool = VK_NULL_HANDLE; VkCommandBuffer scb_v = VK_NULL_HANDLE;
+  // Logits of the last decode step or prefill (last row), into cached RAM (sampling).
+  const float* logits_now() {
+    if (!pfl.size) pfl = alloc((size_t)LOGROWS * NV * 4, SYS);
+    pf_run([&] { to_transfer(); VkBufferCopy bc{logits_a - host.addr, 0, (VkDeviceSize)NV * 4}; vkCmdCopyBuffer(cb, host.b, pfl.b, 1, &bc); });
+    return (const float*)pfl.map;
+  }
   // Logits of the last verify pass ([T][NV], cached RAM) for check / kld.
   const float* verify_logits(uint32_t T) {
     if (!pfl.size) pfl = alloc((size_t)LOGROWS * NV * 4, SYS);
     pf_run([&] {
-      VkBufferCopy bc{PLOG - pf.addr, 0, (VkDeviceSize)T * NV * 4}; vkCmdCopyBuffer(cb, pf.b, pfl.b, 1, &bc);
+      to_transfer(); VkBufferCopy bc{PLOG - pf.addr, 0, (VkDeviceSize)T * NV * 4}; vkCmdCopyBuffer(cb, pf.b, pfl.b, 1, &bc);
     });
     return (const float*)pfl.map;
   }
@@ -706,8 +717,153 @@ static void init_vulkan() {
 
 static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+// Greedy generation with speculative decoding (Step 4). spec 0: plain; 1: n-gram prompt lookup; 2: draft model;
+// 3: n-gram when it matches, else draft model. Keeps the token history between calls, so a new prompt that shares a
+// prefix with the last conversation only prefills the new part (prompt cache). OURS_DRAFT = max draft tokens (default 7).
+struct Generator {
+  Engine& e; Engine* dm = nullptr; uint32_t spec, kmax, nmin, nmax = 4;
+  std::vector<int32_t> h;  // tokens; KV of positions < kvn is valid (h[kvn] is the next token to run, if any)
+  uint32_t kvn = 0, dpos = 0;  // dpos: draft model's valid KV positions
+  double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VMAX + 1] = {0}, dcost = 0;
+  struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; };
+
+  Generator(Engine& en, uint32_t sp, const char* draft_model) : e(en), spec(sp) {
+    kmax = std::min<uint32_t>(getenv("OURS_DRAFT") ? atoi(getenv("OURS_DRAFT")) : 7, Engine::VMAX - 1);
+    nmin = getenv("OURS_NGRAM_MIN") ? atoi(getenv("OURS_NGRAM_MIN")) : 2;
+    if (spec >= 2) {
+      if (!draft_model) die("spec 2/3 need a draft model (OURS_DRAFT_MODEL)");
+      dm = new Engine; dm->tuneDir = e.tuneDir; dm->load(draft_model, e.maxctx); dm->pipelines(); dm->record();
+      if (dm->NV != e.NV) fprintf(stderr, "note: draft vocab %u, target %u\n", dm->NV, e.NV);
+    }
+  }
+  // Draft = the tokens that followed the most recent earlier occurrence of the longest matching suffix (n = nmax..nmin).
+  int lookup(std::vector<int32_t>& d, uint32_t k) {
+    d.clear();
+    for (int n = nmax; n >= (int)nmin; n--) {
+      if (h.size() < (size_t)n + 1) continue;
+      const int32_t* suf = &h[h.size() - n];
+      for (int i = (int)h.size() - n - 1; i >= 0; i--)
+        if (std::equal(suf, suf + n, &h[i])) { size_t st = i + n; d.assign(h.begin() + st, h.begin() + std::min(h.size(), st + k)); return n; }
+    }
+    return 0;
+  }
+  // Adaptive draft length: alpha[src] = running chance that a draft token is accepted given the ones before it were
+  // (src 2..4: n-gram match length, 1: draft model); cost[T] = running wall time of a verify pass over T tokens,
+  // dcost = per draft-model token. Pick the length with the best expected tokens per second (0 = plain decode step).
+  uint32_t pick(int src, uint32_t avail, double per) {
+    if (!cost[1]) return std::min(avail, 1u);
+    uint32_t best = 0; double bestr = 1.0 / cost[1], ex = 0, a = 1;
+    for (uint32_t k = 1; k <= avail; k++) {
+      a *= alpha[src]; ex += a;
+      double c = (cost[k + 1] ? cost[k + 1] : cost[1] * (1 + 0.15 * k)) + per * k;
+      if ((1 + ex) / c > bestr) { bestr = (1 + ex) / c; best = k; }
+    }
+    return best;
+  }
+  static void ema(double& v, double x, double w) { v = v ? v + w * (x - v) : x; }
+  // Draft model: catch up on h[dpos..pos] (accepted tokens it has not seen, then the current token), then k greedy tokens.
+  void draft(std::vector<int32_t>& d, uint32_t pos, uint32_t k) {
+    double t0 = now(); uint32_t m = pos + 1 - dpos; int32_t d1;
+    if (m == 1) { dm->feed(h[pos], pos); d1 = dm->state[0]; }
+    else if (m <= Engine::VMAX) d1 = dm->verify(&h[dpos], m, dpos)[m - 1];
+    else { dm->prefill(&h[dpos], m, dpos); d1 = dm->state[0]; }
+    d.assign(1, d1);
+    if (k > 1) { dm->feed(d1, pos + 1); if (k > 2) dm->steps(k - 2); for (uint32_t i = 2; i <= k; i++) d.push_back(dm->state[2 + pos + i]); }
+    dpos = pos + k;  // it has now seen h[..pos] and d1..d(k-1)
+    ema(dcost, (now() - t0) / k, 0.2);
+  }
+  // One pass per draft length before the first generation (KV rows written past the history are rewritten before use).
+  void calibrate(int32_t tok, uint32_t pos) {
+    std::vector<int32_t> cal(Engine::VMAX, tok);
+    for (int r = 0; r < 2; r++) {
+      double t1 = now(); e.feed(tok, pos); cost[1] = now() - t1;
+      for (uint32_t T = 2; T <= kmax + 1; T++) { t1 = now(); e.verify(cal.data(), T, pos); cost[T] = now() - t1; }
+      if (dm) { t1 = now(); dm->feed(tok, pos); dm->steps(3); dcost = (now() - t1) / 4; }
+    }
+  }
+  // Generates up to n tokens after prompt; emit(token) gets each one (false: stop after it). Greedy.
+  template <class Emit> Stats generate(const std::vector<int32_t>& prompt, uint32_t n, Emit emit) {
+    Stats st; uint32_t np = prompt.size();
+    if (!np || np + n + Engine::VMAX > e.maxctx) die("prompt empty or longer than the context");
+    uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;  // reuse the KV cache for the common prefix
+    st.cached = c; h.assign(prompt.begin(), prompt.end());
+    double tp = now(); e.prefill(h.data() + c, np - c, c); st.prefill_s = now() - tp;
+    if (dm) dpos = std::min(dpos, c);
+    int32_t tok = e.state[0]; uint32_t pos = np;
+    if (spec && !cost[1]) calibrate(tok, pos);
+    std::vector<int32_t> d, in;
+    double t = now(); bool go = true;
+    while (go && st.made < n) {
+      h.push_back(tok); st.made++; kvn = pos;  // h[pos] = tok
+      if (!emit(tok) || st.made >= n) break;
+      uint32_t avail = std::min(kmax, n - st.made); int src = 0;
+      if (spec == 1 || spec == 3) { src = lookup(d, avail); if (src) { uint32_t k = pick(src, d.size(), 0); if (!k) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } d.resize(k); } }
+      if (!src && dm) {
+        uint32_t k = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02));
+        if (k) { draft(d, pos, k); src = 1; } else alpha[1] += (0.7 - alpha[1]) * 0.03;
+      }
+      if (!src) d.clear();
+      st.steps++;
+      double ts = now();
+      if (d.empty()) { e.feed(tok, pos); pos++; tok = e.state[0]; ema(cost[1], now() - ts, 0.1); continue; }
+      in.assign(1, tok); in.insert(in.end(), d.begin(), d.end());
+      const uint32_t* o = e.verify(in.data(), in.size(), pos);
+      ema(cost[in.size()], now() - ts, 0.2);
+      uint32_t a = 0; while (a < d.size() && o[a] == (uint32_t)d[a]) a++;
+      // each draft token tried is one Bernoulli trial: accepted ones succeed, the first rejected one fails
+      for (uint32_t i = 0; i < std::min<uint32_t>(a + 1, d.size()); i++) alpha[src] += ((i < a ? 1.0 : 0.0) - alpha[src]) * 0.1;
+      st.vsteps++; st.drafted += d.size(); st.accepted += a;
+      uint32_t base = pos;
+      for (uint32_t i = 0; i < a && go && st.made < n; i++) { h.push_back(d[i]); st.made++; kvn = base + 1 + i; go = emit(d[i]); }
+      if (!go || st.made >= n) { kvn = std::min<uint32_t>(kvn + 1, base + a + 1); break; }  // KV holds the accepted drafts too
+      pos += a + 1; tok = o[a];
+      if (dm) dpos = std::min(dpos, pos);  // draft KV past the accepted tokens holds rejected ones
+    }
+    st.decode_s = now() - t;
+    return st;
+  }
+  // Sampled generation (temperature > 0): temperature, then top-k, then top-p, on the CPU from the step's logits.
+  // No speculation (drafts would need rejection sampling).
+  template <class Emit> Stats generate_sampled(const std::vector<int32_t>& prompt, uint32_t n, float temp, float top_p, uint32_t top_k, uint64_t seed, Emit emit) {
+    Stats st; uint32_t np = prompt.size();
+    if (!np || np + n + Engine::VMAX > e.maxctx) die("prompt empty or longer than the context");
+    uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;
+    st.cached = c; h.assign(prompt.begin(), prompt.end());
+    double tp = now(); e.prefill(h.data() + c, np - c, c); st.prefill_s = now() - tp;
+    if (dm) dpos = std::min(dpos, c);
+    std::mt19937_64 rng(seed); std::vector<std::pair<float, int32_t>> cand;
+    auto sample = [&](const float* lo) {
+      cand.clear(); float mx = -1e30f;
+      for (uint32_t v = 0; v < e.NV; v++) mx = std::max(mx, lo[v]);
+      for (uint32_t v = 0; v < e.NV; v++) if (lo[v] > mx - 30.0f * temp) cand.push_back({(lo[v] - mx) / temp, (int32_t)v});  // the rest is < e^-30
+      uint32_t k = top_k ? std::min<uint32_t>(top_k, cand.size()) : cand.size();
+      std::partial_sort(cand.begin(), cand.begin() + k, cand.end(), [](auto& a, auto& b) { return a.first > b.first; }); cand.resize(k);
+      double z = 0; for (auto& c2 : cand) z += exp(c2.first);
+      double acc = 0; size_t keep = cand.size();
+      for (size_t i = 0; i < cand.size(); i++) { acc += exp(cand[i].first) / z; if (acc >= top_p) { keep = i + 1; break; } }
+      double z2 = 0; for (size_t i = 0; i < keep; i++) z2 += exp(cand[i].first);
+      double r = std::uniform_real_distribution<double>(0, z2)(rng), a = 0;
+      for (size_t i = 0; i < keep; i++) { a += exp(cand[i].first); if (r <= a) return cand[i].second; }
+      return cand[keep - 1].second;
+    };
+    int32_t tok = sample(e.logits_now()); uint32_t pos = np;
+    double t = now();
+    while (st.made < n) {
+      h.push_back(tok); st.made++; kvn = pos;
+      if (!emit(tok) || st.made >= n) break;
+      st.steps++; e.feed(tok, pos); pos++; tok = sample(e.logits_now());
+    }
+    st.decode_s = now() - t;
+    return st;
+  }
+};
+
+#ifdef OURS_SERVER
+#include "server.inc"
+#endif
+
 int main(int argc, char** argv) {
-  if (argc < 4) die("usage: ours check <model> <ref.bin> | ours bench <model> <n_prompt> <n_gen>");
+  if (argc < 3 || (argc < 4 && std::string(argv[1]) != "serve")) die("usage: ours check <model> <ref.bin> | ours bench <model> <n_prompt> <n_gen> | ours gen ... | ours-server serve <model> [options]");
   std::string exe = argv[0]; spvDir = exe.substr(0, exe.rfind('/') + 1) + "shaders";
   std::string cmd = argv[1];
   init_vulkan();
@@ -715,6 +871,13 @@ int main(int argc, char** argv) {
   if (const char* td = getenv("OURS_TUNE_DIR")) e.tuneDir = td;
   double t0 = now(); e.load(argv[2], getenv("OURS_CTX") ? atoi(getenv("OURS_CTX")) : 4096); e.pipelines(); e.record(cmd == "profile", cmd == "check" || cmd == "kld" || cmd == "determinism");
   fprintf(stderr, "loaded in %.2f s\n", now() - t0);
+  if (cmd == "serve") {
+#ifdef OURS_SERVER
+    return serve(e, argc, argv);
+#else
+    die("this binary has no server: use ours-server");
+#endif
+  }
 
   if (cmd == "check") {
     FILE* f = fopen(argv[3], "rb"); if (!f) die("no ref file");
@@ -881,101 +1044,16 @@ int main(int argc, char** argv) {
     if (!e.pfprof.empty()) { double tot = 0; for (auto& [k, v] : e.pfprof) tot += v; for (auto& [k, v] : e.pfprof) fprintf(stderr, "%-40s %9.2f ms  %5.1f%%\n", k.c_str(), v / (reps + 1), 100 * v / tot); }
   } else if (cmd == "gen") {  // ours gen <model> <prompt.tok> <n_gen> [spec]: greedy generation from a token-id file.
     // spec 1: n-gram prompt-lookup drafts; 2: draft model (OURS_DRAFT_MODEL); 3: n-gram when it matches, else draft model.
-    // Drafts are checked by verify(); OURS_DRAFT = max draft tokens (default 7).
-    std::vector<int32_t> h; { FILE* f = fopen(argv[3], "r"); if (!f) die("no prompt file"); int t; while (fscanf(f, "%d", &t) == 1) h.push_back(t); fclose(f); }
+    std::vector<int32_t> prompt; { FILE* f = fopen(argv[3], "r"); if (!f) die("no prompt file"); int t; while (fscanf(f, "%d", &t) == 1) prompt.push_back(t); fclose(f); }
     uint32_t ng = atoi(argv[4]), spec = argc > 5 ? atoi(argv[5]) : 0;
-    uint32_t kmax = getenv("OURS_DRAFT") ? atoi(getenv("OURS_DRAFT")) : 7, nmin = getenv("OURS_NGRAM_MIN") ? atoi(getenv("OURS_NGRAM_MIN")) : 2, nmax = 4;
-    kmax = std::min(kmax, Engine::VMAX - 1);
-    bool stop_eos = !getenv("OURS_NO_EOS");
-    uint32_t np = h.size(); if (np + ng + Engine::VMAX > e.maxctx) die("prompt + n_gen > max ctx");
-    Engine* dm = nullptr;
-    if (spec >= 2) {
-      if (!getenv("OURS_DRAFT_MODEL")) die("spec 2/3 need OURS_DRAFT_MODEL");
-      dm = new Engine; dm->tuneDir = e.tuneDir; dm->load(getenv("OURS_DRAFT_MODEL"), e.maxctx); dm->pipelines(); dm->record();
-      if (dm->NV != e.NV) fprintf(stderr, "note: draft vocab %u, target %u\n", dm->NV, e.NV);
-    }
-    double tp = now(); e.prefill(h.data(), np, 0); if (dm) dm->prefill(h.data(), np, 0, false); tp = now() - tp;
-    uint32_t dpos = np;  // draft model: positions 0..dpos-1 of h are in its KV cache
-    // Draft = the tokens that followed the most recent earlier occurrence of the longest matching suffix (n = nmax..nmin).
-    auto lookup = [&](std::vector<int32_t>& d, uint32_t k) -> int {
-      d.clear();
-      for (int n = nmax; n >= (int)nmin; n--) {
-        if (h.size() < (size_t)n + 1) continue;
-        const int32_t* suf = &h[h.size() - n];
-        for (int i = (int)h.size() - n - 1; i >= 0; i--)
-          if (std::equal(suf, suf + n, &h[i])) { size_t st = i + n; d.assign(h.begin() + st, h.begin() + std::min(h.size(), st + k)); return n; }
-      }
-      return 0;
-    };
-    // Adaptive draft length: alpha[src] = running chance that a draft token is accepted given the ones before it were
-    // (src 2..4: n-gram match length, 1: draft model); cost[T] = running wall time of a verify pass over T tokens,
-    // dcost = per draft-model token. Pick the length with the best expected tokens per second (0 = plain decode step).
-    // A skipped source drifts back up, so it is re-tried now and then.
-    double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VMAX + 1] = {0}, dcost = 0;
-    auto pick = [&](int src, uint32_t avail, double per) -> uint32_t {
-      if (!cost[1]) return std::min(avail, 1u);
-      uint32_t best = 0; double bestr = 1.0 / cost[1], ex = 0, a = 1;
-      for (uint32_t k = 1; k <= avail; k++) {
-        a *= alpha[src]; ex += a;
-        double c = (cost[k + 1] ? cost[k + 1] : cost[1] * (1 + 0.15 * k)) + per * k;
-        if ((1 + ex) / c > bestr) { bestr = (1 + ex) / c; best = k; }
-      }
-      return best;
-    };
-    auto ema = [](double& v, double x, double w) { v = v ? v + w * (x - v) : x; };
-    // Draft model: catch up on h[dpos..pos] (accepted tokens it has not seen, then tok), then k greedy tokens.
-    auto draft = [&](std::vector<int32_t>& d, uint32_t pos, uint32_t k) {
-      double t0 = now(); uint32_t m = pos + 1 - dpos; int32_t d1;
-      if (m == 1) { dm->feed(h[pos], pos); d1 = dm->state[0]; }
-      else if (m <= Engine::VMAX) d1 = dm->verify(&h[dpos], m, dpos)[m - 1];
-      else { dm->prefill(&h[dpos], m, dpos); d1 = dm->state[0]; }
-      d.assign(1, d1);
-      if (k > 1) { dm->feed(d1, pos + 1); if (k > 2) dm->steps(k - 2); for (uint32_t i = 2; i <= k; i++) d.push_back(dm->state[2 + pos + i]); }
-      dpos = pos + k;  // it has now seen h[..pos] and d1..d(k-1)
-      ema(dcost, (now() - t0) / k, 0.2);
-    };
-    int32_t tok = e.state[0];
-    if (spec) {  // calibrate pass costs before timing; the KV rows written at np.. are rewritten by real tokens before any read
-      std::vector<int32_t> cal(Engine::VMAX, tok);
-      for (int r = 0; r < 2; r++) {
-        double t1 = now(); e.feed(tok, np); cost[1] = now() - t1;
-        for (uint32_t T = 2; T <= kmax + 1; T++) { t1 = now(); e.verify(cal.data(), T, np); cost[T] = now() - t1; }
-        if (dm) { t1 = now(); dm->feed(tok, np); dm->steps(3); dcost = (now() - t1) / 4; }
-      }
-    }
-    uint32_t pos = np, made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0;
-    std::vector<int32_t> d, in;
-    double t = now();
-    while (made < ng && !(stop_eos && tok == e.eos)) {
-      h.push_back(tok); made++;  // h[pos] = tok
-      if (made >= ng) break;
-      uint32_t avail = std::min(kmax, ng - made); int src = 0;
-      if (spec == 1 || spec == 3) { src = lookup(d, avail); if (src) { uint32_t k = pick(src, d.size(), 0); if (!k) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } d.resize(k); } }
-      if (!src && dm) {
-        uint32_t k = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02));
-        if (k) { draft(d, pos, k); src = 1; } else { alpha[1] += (0.7 - alpha[1]) * 0.03; d.clear(); }
-      }
-      if (!src) d.clear();
-      steps++;
-      double ts = now();
-      if (d.empty()) { e.feed(tok, pos); pos++; tok = e.state[0]; ema(cost[1], now() - ts, 0.1); continue; }
-      in.assign(1, tok); in.insert(in.end(), d.begin(), d.end());
-      const uint32_t* o = e.verify(in.data(), in.size(), pos);
-      ema(cost[in.size()], now() - ts, 0.2);
-      uint32_t a = 0; while (a < d.size() && o[a] == (uint32_t)d[a]) a++;
-      // each draft token tried is one Bernoulli trial: accepted ones succeed, the first rejected one fails
-      for (uint32_t i = 0; i < std::min<uint32_t>(a + 1, d.size()); i++) alpha[src] += ((i < a ? 1.0 : 0.0) - alpha[src]) * 0.1;
-      vsteps++; drafted += d.size(); accepted += a;
-      for (uint32_t i = 0; i < a && made < ng; i++) { h.push_back(d[i]); made++; if (stop_eos && d[i] == e.eos) { tok = e.eos; break; } }
-      if (tok == e.eos && stop_eos) break;
-      pos += a + 1; tok = o[a];
-      if (dm) dpos = std::min(dpos, pos);  // draft KV past the accepted tokens holds rejected ones
-    }
-    double dt = now() - t;
-    if (const char* of = getenv("OURS_OUT")) { FILE* f = fopen(of, "w"); for (size_t i = np; i < h.size(); i++) fprintf(f, "%d\n", h[i]); fclose(f); }
+    if (prompt.size() + ng + Engine::VMAX > e.maxctx) die("prompt + n_gen > max ctx");
+    Generator G(e, spec, getenv("OURS_DRAFT_MODEL"));
+    std::vector<int32_t> out;
+    auto st = G.generate(prompt, ng, [&](int32_t t) { out.push_back(t); return !(getenv("OURS_NO_EOS") == nullptr && t == e.eos); });
+    if (const char* of = getenv("OURS_OUT")) { FILE* f = fopen(of, "w"); for (int32_t t : out) fprintf(f, "%d\n", t); fclose(f); }
     // tok_s: tokens made after the prefill's own first token, over the decode time
-    printf("{\"n_prompt\": %u, \"n_gen\": %u, \"prefill_s\": %.4f, \"seconds\": %.4f, \"tok_s\": %.2f, \"steps\": %u, \"verify_steps\": %u, \"drafted\": %u, \"accepted\": %u}\n",
-           np, made, tp, dt, (made - 1) / dt, steps, vsteps, drafted, accepted);
+    printf("{\"n_prompt\": %zu, \"n_gen\": %u, \"prefill_s\": %.4f, \"seconds\": %.4f, \"tok_s\": %.2f, \"steps\": %u, \"verify_steps\": %u, \"drafted\": %u, \"accepted\": %u}\n",
+           prompt.size(), st.made, st.prefill_s, st.decode_s, (st.made - 1) / st.decode_s, st.steps, st.vsteps, st.drafted, st.accepted);
   } else if (cmd == "vbench") {  // ours vbench <model> <ctx>: time of one verify pass per token count (vs one decode step)
     uint32_t np = atoi(argv[3]); std::vector<int32_t> toks(np + Engine::VMAX); for (uint32_t i = 0; i < toks.size(); i++) toks[i] = (i * 7919u + 13u) % (e.NV - 1000);
     e.prefill(toks.data(), np, 0);

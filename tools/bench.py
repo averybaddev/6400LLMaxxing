@@ -90,7 +90,7 @@ def run_ours(model, workload, extra):
     t0 = time.time()
     # pp: batched prefill of n tokens from position 0 (one warm-up run inside, then one timed run), like llama-bench -p n
     args = ["pp", model, str(n), "1"] if kind == "pp" else ["bench", model, "1", str(n)]
-    env = dict(os.environ, OURS_CTX=str(max(4096, n + 64)))
+    env = dict(os.environ, OURS_CTX=os.environ.get("OURS_CTX", str(max(4096, n + 64))))  # env wins (8B: 2048 fits VRAM)
     p = subprocess.run([str(ROOT / "build/native/engines/ours/ours"), *args, *extra], capture_output=True, text=True, env=env)
     if p.returncode != 0: raise RuntimeError(f"ours failed: {p.stderr[-2000:]}")
     r = json.loads(p.stdout.strip().splitlines()[-1])
