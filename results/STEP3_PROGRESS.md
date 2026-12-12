@@ -34,7 +34,7 @@ The prompt goes through in micro-batches of up to 512 tokens. All numbers at sto
 v3b over v3: the next K step's global loads are issued before the current step's math (+9%), the Q6_K tile load is spread over all threads, and Q6_K scales are pre-multiplied floats (32-bit integer multiplies are quarter rate): Q6_K GEMM −20%.
 
 ## Quality
-- Wikitext-2 gate through prefill (100 chunks × 512, 25,500 positions): PPL 10.878, mean KLD 0.02538 (llama.cpp 0.02553), same top-1 92.43% (llama.cpp 92.46%). The whole gate now takes 2 minutes instead of 20.
+- Wikitext-2 gate through prefill, final v3b (100 chunks × 512, 25,500 positions): PPL 10.884 (llama.cpp 10.878), mean KLD 0.02534 (llama.cpp 0.02553), same top-1 92.47% (llama.cpp 92.46%). The whole gate now takes 2 minutes instead of 20.
 - Long context, vs llama.cpp logits on a 2,977-token wikitext passage (last 417 positions): mean KL 0.000625 with fp16 attention, 0.000613 with fp32, 0.000638 for our decode path. Same top-1 at 98.8–99.3% of positions.
 - Prefill matches llama.cpp on all 7 test models (72-position check, top-1 98.6–100%).
 - Shieldstral (a safety classifier: wikitext perplexity is meaningless for it, llama.cpp itself reports 8e11) vs llama.cpp on the same file, 25,500 positions: mean KLD 0.00077; our float decode path gives the same (0.00073), so int8 isn't the cause.
