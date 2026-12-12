@@ -66,7 +66,6 @@ void main() {
     float acc[NR * CPG], acc2[NR * CPG];
     for (uint r = 0; r < NR * CPG; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
     for (uint c = lane; c < CH; c += TPR) {
-#if QT == 1
       if (NC > 1 && NR > 1 && (!DUAL || NR <= 2)) {  // verify pass, several rows: each input slice read from LDS once serves all NR rows (and both matrices)
         WB w[NR], w2[DUAL ? NR : 1]; float dv[NR], dv2[NR];
         for (uint r = 0; r < NR; r++) {
@@ -75,6 +74,7 @@ void main() {
         }
         for (uint col = 0; col < CPG; col++) {
           float t[NR], t2[NR]; for (uint r = 0; r < NR; r++) { t[r] = 0.0; t2[r] = 0.0; }
+#if QT == 1
           for (uint cc = 0; cc < 4; cc++) {
             uint p = c * BS + 32 * cc, v = (col * XW + p / 4) / 4, xb = col * XD + p / 32; uvec4 x0 = xq4[v], x1 = xq4[v + 1];
             float x2 = 2.0 * xd[xb], xs = xs16[2 * xb] + xs16[2 * xb + 1];
@@ -89,11 +89,21 @@ void main() {
               }
             }
           }
+#else
+          for (uint cc = 0; cc < 4; cc++) {  // Q2_0: 16 positions per step, sum (q - 1) x
+            uint pp = c * BS + 16 * cc; uvec4 xv = xq4[(col * XW + pp / 4) / 4];
+            float xdv = xd[col * XD + pp / 32], xsv = xs16[col * X16 + pp / 16];
+            for (uint r = 0; r < NR; r++) {
+              int s1 = 0; for (uint k = 0; k < 4; k++) s1 = dotPacked4x8AccSatEXT(int(w[r].w[k][cc]), int(xv[k]), s1);
+              t[r] += xdv * float(s1) - xsv;
+              if (DUAL) { int s2 = 0; for (uint k = 0; k < 4; k++) s2 = dotPacked4x8AccSatEXT(int(w2[r].w[k][cc]), int(xv[k]), s2); t2[r] += xdv * float(s2) - xsv; }
+            }
+          }
+#endif
           for (uint r = 0; r < NR; r++) { acc[r * CPG + col] += dv[r] * t[r]; if (DUAL) acc2[r * CPG + col] += dv2[r] * t2[r]; }
         }
         continue;
       }
-#endif
       for (uint r = 0; r < NR; r++) {
         uint b = min(row0 + r, pc.u0 - 1u) * NB + B0 + c;
         WB w = decb(Q.v[b]), w2; float dv = float(Dd.v[b]), dv2;

@@ -102,7 +102,8 @@ on this card (~10-15 ms each vs 38 ms per decode step), its replies (with thinki
 1-bit verify kernel (extra): with several rows per thread, each int8 input slice is read from LDS once for all rows (and
 both gate/up matrices). Verify of 4 / 8 tokens: Bonsai-8B 62.6 / 124.8 -> 24.0 / 36.4 ms (decode 12.3), Bonsai-27B
 82.8 / 232 -> 69.1 / 129.6 ms (decode 38.0). n-gram speculation, 256 tokens: Bonsai-8B summarize 83 -> 149 tok/s,
-code_edit 77 -> 88; Bonsai-27B summarize 26.3 -> 31.9, code_edit 25.9 -> 28.4. Decode keeps the old path (1% faster there).
+code_edit 77 -> 88; Bonsai-27B summarize 26.3 -> 31.9, code_edit 25.9 -> 28.4. Decode keeps the old path (1% faster there). Q2_0 (Ternary-Bonsai-8B) took the same path plus verify tuning: T=4 38.3 -> 27.2 ms,
+T=8 69.4 -> 42.0 ms; n-gram speculation code_edit 49.8 -> 57.3, summarize 52.7 -> 61.7 tok/s.
 
 ## 3. Where the gains came from
 1. **One model, one GPU** (Step 2): fused kernels per matrix shape (norm into matvec input, residual add, gate/up + SiLU),
