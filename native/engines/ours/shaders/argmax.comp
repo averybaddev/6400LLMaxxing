@@ -2,10 +2,11 @@
 #include "common.glsl"
 layout(local_size_x = 1024) in;
 // Greedy pick on the GPU: writes the next token, records it, advances pos. a0 = logits, a7 = state, u0 = n_vocab.
+// u1 = 1 (verify): row = workgroup y of logits [rows][n_vocab], its pick goes to a1[row]; state untouched.
 shared float bv[16];
 shared uint bi[16];
 void main() {
-  F32 L = F32(pc.a0); uint tid = gl_LocalInvocationID.x;
+  F32 L = F32(pc.a0 + 4ul * pc.u0 * gl_WorkGroupID.y); uint tid = gl_LocalInvocationID.x;
   float best = -1e38; uint idx = 0xFFFFFFFFu;
   for (uint i = tid; i < pc.u0; i += 1024) { float v = L.v[i]; if (v > best) { best = v; idx = i; } }
   float m = subgroupMax(best);
@@ -16,6 +17,7 @@ void main() {
     float b = bv[0]; uint bix = bi[0];
     for (uint s = 1; s < gl_NumSubgroups; s++) if (bv[s] > b || (bv[s] == b && bi[s] < bix)) { b = bv[s]; bix = bi[s]; }
     bix = min(bix, pc.u0 - 1);  // all-NaN logits leave no winner: never hand the embedding lookup an out-of-range row
+    if (pc.u1 == 1u) { U32(pc.a1).v[gl_WorkGroupID.y] = bix; return; }
     U32 St = U32(pc.a7); uint pos = St.v[1];
     St.v[0] = bix; St.v[2 + pos + 1] = bix; St.v[1] = pos + 1;
   }

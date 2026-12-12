@@ -1,0 +1,3 @@
+<|im_start|>user
+Write a short story (about 400 words) about a lighthouse keeper who finds a strange radio on the beach.<|im_end|>
+<|im_start|>assistant

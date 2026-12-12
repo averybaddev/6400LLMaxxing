@@ -14,34 +14,42 @@ layout(constant_id = 5) const bool DUAL = false;
 layout(constant_id = 6) const bool OUT_ADD = false;
 layout(constant_id = 8) const uint RB = 1;
 layout(constant_id = 7) const uint KS = 1;
+layout(constant_id = 9) const uint NC = 1;
+layout(constant_id = 10) const bool PRE = false;  // input already int8 (quant_rows), see load_x  // input columns (tokens) sharing each weight read; >1 needs Q8
 layout(local_size_x_id = 0) in;
 #define Q8
 #include "load_x.glsl"
 // a0 = bits [row][block] uvec4, a1 = f16 d [row][block]; a2/a3 second matrix; a4 = input, a5 = norm weight, a6 = output, u0 = rows.
 // Q2_0 bits are repacked so byte i, bit pair k of each uint holds position 4k + i of its 16 (one shift + mask = 4 consecutive weights).
+// A block's weights are expanded once into int8 lanes (w), then applied to each input column.
 #if QT == 1
 const uint BS = 128;
-float blk(uvec4 q, float d, uint p) {  // p = first position of this block in the LDS slice
+struct WB { uint w[32]; };  // w[8c + n]: bits as 0/1 bytes, positions 32c + 4n .. +3
+WB decb(uvec4 q) { WB b; for (uint c = 0; c < 4; c++) for (uint n = 0; n < 8; n++) b.w[8 * c + n] = ((q[c] >> (4 * n)) & 0xFu) * 0x00204081u & 0x01010101u; return b; }
+float blk(WB b, uint p, uint col) {  // p = first position of this block in the LDS slice; sum (2 bit - 1) x
   float t = 0.0;
-  for (uint c = 0; c < 4; c++) {  // uint c: positions p + 32c .. +31, one int8 scale block
-    int s1 = 0; uint x4 = (p + 32 * c) / 4;
-    for (uint n = 0; n < 8; n++) s1 = dotPacked4x8AccSatEXT(int(((q[c] >> (4 * n)) & 0xFu) * 0x00204081u & 0x01010101u), int(xq[x4 + n]), s1);
-    uint xb = (p + 32 * c) / 32;
-    t += 2.0 * xd[xb] * float(s1) - (xs16[2 * xb] + xs16[2 * xb + 1]);  // sum (2b - 1) x
+  for (uint c = 0; c < 4; c++) {
+    uint v = (col * XW + (p + 32 * c) / 4) / 4; uvec4 x0 = xq4[v], x1 = xq4[v + 1];
+    int s1 = 0;
+    for (uint n = 0; n < 4; n++) { s1 = dotPacked4x8AccSatEXT(int(b.w[8 * c + n]), int(x0[n]), s1); s1 = dotPacked4x8AccSatEXT(int(b.w[8 * c + 4 + n]), int(x1[n]), s1); }
+    uint xb = col * XD + (p + 32 * c) / 32;
+    t += 2.0 * xd[xb] * float(s1) - (xs16[2 * xb] + xs16[2 * xb + 1]);
   }
-  return d * t;
+  return t;
 }
 #else
 const uint BS = 64;
-float blk(uvec4 q, float d, uint p) {
+struct WB { uvec4 w[4]; };  // w[k][c]: positions 16c + 4k .. +3, values q in 0..3
+WB decb(uvec4 q) { WB b; for (uint k = 0; k < 4; k++) b.w[k] = (q >> (2 * k)) & 0x03030303u; return b; }
+float blk(WB b, uint p, uint col) {  // sum (q - 1) x
   float t = 0.0;
-  for (uint c = 0; c < 4; c++) {  // uint c: positions p + 16c .. +15
-    int s = 0; uint x4 = (p + 16 * c) / 4;
-    for (uint k = 0; k < 4; k++) s = dotPacked4x8AccSatEXT(int((q[c] >> (2 * k)) & 0x03030303u), int(xq[x4 + k]), s);
-    uint pp = p + 16 * c;
-    t += xd[pp / 32] * float(s) - xs16[pp / 16];  // sum (q - 1) x
+  for (uint c = 0; c < 4; c++) {
+    uint pp = p + 16 * c; uvec4 xv = xq4[(col * XW + pp / 4) / 4];
+    int s = 0;
+    for (uint k = 0; k < 4; k++) s = dotPacked4x8AccSatEXT(int(b.w[k][c]), int(xv[k]), s);
+    t += xd[col * XD + pp / 32] * float(s) - xs16[col * X16 + pp / 16];
   }
-  return d * t;
+  return t;
 }
 #endif
 
@@ -53,23 +61,29 @@ void main() {
   for (uint rbi = 0; rbi < RB; rbi++) {
     uint row0 = ((rb * RB + rbi) * (WG / TPR) + tid / TPR) * NR;
     U4 Q = U4(pc.a0), Q2 = U4(pc.a2); F16 Dd = F16(pc.a1), D2 = F16(pc.a3);
-    float acc[NR], acc2[NR];
-    for (uint r = 0; r < NR; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
+    float acc[NR * NC], acc2[NR * NC];
+    for (uint r = 0; r < NR * NC; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
     for (uint c = lane; c < CH; c += TPR) {
       for (uint r = 0; r < NR; r++) {
         uint b = min(row0 + r, pc.u0 - 1u) * NB + B0 + c;
-        acc[r] += blk(Q.v[b], float(Dd.v[b]), c * BS);
-        if (DUAL) acc2[r] += blk(Q2.v[b], float(D2.v[b]), c * BS);
+        WB w = decb(Q.v[b]), w2; float dv = float(Dd.v[b]), dv2;
+        if (DUAL) { w2 = decb(Q2.v[b]); dv2 = float(D2.v[b]); }
+        for (uint col = 0; col < NC; col++) {
+          acc[r * NC + col] += dv * blk(w, c * BS, col);
+          if (DUAL) acc2[r * NC + col] += dv2 * blk(w2, c * BS, col);
+        }
       }
     }
     F32 O = F32(pc.a6);
     for (uint r = 0; r < NR; r++) {
-      float v = subgroupClusteredAdd(acc[r], TPR);
-      if (DUAL) v = v / (1.0 + exp(-v)) * subgroupClusteredAdd(acc2[r], TPR);
-      uint row = row0 + r;
-      if (lane == 0 && row < pc.u0) {
-        if (KS > 1) O.v[slice * pc.u0 + row] = v;
-        else O.v[row] = OUT_ADD ? O.v[row] + v : v;
+      for (uint col = 0; col < NC; col++) {  // column col: output row col * rows; partials [KS][NC][rows]
+        float v = subgroupClusteredAdd(acc[r * NC + col], TPR);
+        if (DUAL) v = v / (1.0 + exp(-v)) * subgroupClusteredAdd(acc2[r * NC + col], TPR);
+        uint row = row0 + r, o = col * pc.u0 + row;
+        if (lane == 0 && row < pc.u0) {
+          if (KS > 1) O.v[slice * NC * pc.u0 + o] = v;
+          else O.v[o] = OUT_ADD ? O.v[o] + v : v;
+        }
       }
     }
   }

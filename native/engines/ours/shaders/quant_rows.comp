@@ -4,6 +4,7 @@
 // One workgroup per row t. MODE 0: plain; 1: RMSNorm * weight first; 2: silu(a) * b first (the FFN gate/up product).
 // a0 = input rows f32 [T][K], a1 = norm weight [K] (mode 1) or b rows [T][K] (mode 2),
 // a2 = out int8 [T][K] (4 per uint), a3 = out scale [T][K/32], a4 = out scale * sum of the 32 int8 values [T][K/32]. f0 = eps.
+// a5 != 0: also scale * sum per 16 values [T][K/16] (the matvec kernels' int8 input, see load_x PRE).
 layout(constant_id = 0) const uint K = 2560;
 layout(constant_id = 1) const uint MODE = 0;
 layout(local_size_x = 256) in;
@@ -30,6 +31,8 @@ void main() {
     ivec4 q = ivec4(round(v * (d > 0.0 ? 1.0 / d : 0.0)));
     Q.v[r4 + i] = uint(q.x & 0xFF) | (uint(q.y & 0xFF) << 8) | (uint(q.z & 0xFF) << 16) | (uint(q.w & 0xFF) << 24);
     int s = subgroupClusteredAdd(q.x + q.y + q.z + q.w, 8);
+    int s16 = subgroupClusteredAdd(q.x + q.y + q.z + q.w, 4);
+    if (pc.a5 != 0ul && (i & 3u) == 0u) F32(pc.a5).v[t * (K / 16) + i / 4] = d * float(s16);
     if ((i & 7u) == 0u) { Dd.v[t * (K / 32) + i / 8] = d; S.v[t * (K / 32) + i / 8] = d * float(s); }
   }
 }

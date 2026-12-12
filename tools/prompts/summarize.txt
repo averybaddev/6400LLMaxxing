@@ -1,0 +1,11 @@
+<|im_start|>user
+Read this text:
+
+The Industrial Revolution, which took place from the 18th to 19th centuries, was a period during which predominantly agrarian, rural societies in Europe and America became industrial and urban. Prior to the Industrial Revolution, which began in Britain in the late 1700s, manufacturing was often done in people's homes, using hand tools or basic machines. Industrialization marked a shift to powered, special-purpose machinery, factories and mass production.
+
+The iron and textile industries, along with the development of the steam engine, played central roles in the Industrial Revolution, which also saw improved systems of transportation, communication and banking. While industrialization brought about an increased volume and variety of manufactured goods and an improved standard of living for some, it also resulted in often grim employment and living conditions for the poor and working classes.
+
+Britain had great deposits of coal and iron ore, which proved essential for industrialization. Additionally, Britain was a politically stable society, as well as the world's leading colonial power, which meant its colonies could serve as a source for raw materials, as well as a marketplace for manufactured goods. As demand for British goods increased, merchants needed more cost-effective methods of production, which led to the rise of mechanization and the factory system.
+
+For each paragraph, quote its first sentence exactly, then summarize the paragraph in one sentence.<|im_end|>
+<|im_start|>assistant

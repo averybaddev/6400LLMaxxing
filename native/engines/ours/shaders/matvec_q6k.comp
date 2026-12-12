@@ -12,27 +12,42 @@ layout(constant_id = 5) const bool DUAL = false;  // unused for Q6_K
 layout(constant_id = 6) const bool OUT_ADD = false;
 layout(constant_id = 8) const uint RB = 1;  // row blocks per workgroup, done in a loop: the LDS input is loaded once for all
 layout(constant_id = 7) const uint KS = 1;  // K split across workgroups: >1 writes partial sums [KS][rows] to a6 (see add_partials)
+layout(constant_id = 9) const uint NC = 1;
+layout(constant_id = 10) const bool PRE = false;  // input already int8 (quant_rows), see load_x  // input columns (tokens) sharing each weight read; >1 needs Q8
 layout(local_size_x_id = 0) in;
 #include "load_x.glsl"
 // Weights: a0 = q stream [row][block][4 units][3] uvec4 (ql lo, ql hi, qh for 16 positions), a1 = int8 scales [row][block] uvec4,
 // a2 = f16 d [row][block]. a4 = input, a5 = norm weight, a6 = output, u0 = rows.
 
+#ifdef Q8
+// int8 input: a unit's 64 weights are decoded once (6-bit values per group g, d * scale), then applied to each column.
+struct W6 { uvec4 q[4]; vec4 s; };
+W6 dec6(uvec4 A, uvec4 B, uvec4 C, uvec4 sc, float d, uint n, uint lh) {
+  W6 w;
+  for (uint g = 0; g < 4; g++) {
+    uint k = 8 * n + lh + 2 * g;
+    w.s[g] = d * float(bitfieldExtract(int(sc[k >> 2]), int(8 * (k & 3)), 8));
+    uvec4 src = (g & 1) == 0 ? A : B;
+    w.q[g] = ((g < 2 ? src : src >> 4) & 0x0F0F0F0Fu) | (((C >> (2 * g)) & 0x03030303u) << 4);
+  }
+  return w;
+}
+float apply6(W6 w, uint x4, uint col) {  // group g covers words x4 + 8g .. +3 of the slice
+  float tot = 0.0;
+  for (uint g = 0; g < 4; g++) {
+    uint xw = x4 + 8 * g; uvec4 xv = xq4[(col * XW + xw) / 4];
+    int iq = 0;
+    for (uint c = 0; c < 4; c++) iq = dotPacked4x8AccSatEXT(int(w.q[g][c]), int(xv[c]), iq);
+    tot += w.s[g] * (xd[col * XD + xw / 8] * float(iq) - 32.0 * xs16[col * X16 + xw / 4]);
+  }
+  return tot;
+}
+#else
 float unit(uvec4 A, uvec4 B, uvec4 C, uvec4 sc, float d, uint n, uint lh, uint x4) {
   float tot = 0.0;
   for (uint g = 0; g < 4; g++) {
     uint k = 8 * n + lh + 2 * g;
     float s = float(bitfieldExtract(int(sc[k >> 2]), int(8 * (k & 3)), 8));
-#ifdef Q8
-    uint p = 4 * (x4 + 8 * g);  // first of these 16 positions
-    int iq = 0;
-    for (uint c = 0; c < 4; c++) {
-      uint src = (g & 1) == 0 ? A[c] : B[c];
-      uint q = ((g < 2 ? src : src >> 4) & 0x0F0F0F0Fu) | (((C[c] >> (2 * g)) & 0x03030303u) << 4);
-      iq = dotPacked4x8AccSatEXT(int(q), int(xq[x4 + 8 * g + c]), iq);
-    }
-    tot += s * (xd[p / 32] * float(iq) - 32.0 * xs16[p / 16]);
-  }
-#else
     float dq = 0.0, sx = 0.0;
     for (uint c = 0; c < 4; c++) {
       uint src = (g & 1) == 0 ? A[c] : B[c];
@@ -43,9 +58,9 @@ float unit(uvec4 A, uvec4 B, uvec4 C, uvec4 sc, float d, uint n, uint lh, uint x
     }
     tot += s * (dq - 32.0 * sx);
   }
-#endif
   return d * tot;
 }
+#endif
 
 void main() {
   const uint slice = gl_WorkGroupID.x % KS, rb = gl_WorkGroupID.x / KS;
@@ -55,22 +70,29 @@ void main() {
   for (uint rbi = 0; rbi < RB; rbi++) {
     uint row0 = ((rb * RB + rbi) * (WG / TPR) + tid / TPR) * NR;
     U4 Q = U4(pc.a0), S = U4(pc.a1); F16 D = F16(pc.a2);
-    float acc[NR];
-    for (uint r = 0; r < NR; r++) acc[r] = 0.0;
+    float acc[NR * NC];
+    for (uint r = 0; r < NR * NC; r++) acc[r] = 0.0;
     for (uint c = lane; c < CH; c += TPR) {
       uint lb = c >> 2, b = B0 + lb, uu = c & 3, n = uu >> 1, lh = uu & 1, x4 = (lb * 256 + 128 * n + 16 * lh) / 4;
       for (uint r = 0; r < NR; r++) {
         uint blk = min(row0 + r, pc.u0 - 1u) * NB + b, qi = (blk * 4 + uu) * 3;
+#ifdef Q8
+        W6 w = dec6(Q.v[qi], Q.v[qi + 1], Q.v[qi + 2], S.v[blk], float(D.v[blk]), n, lh);
+        for (uint col = 0; col < NC; col++) acc[r * NC + col] += apply6(w, x4, col);
+#else
         acc[r] += unit(Q.v[qi], Q.v[qi + 1], Q.v[qi + 2], S.v[blk], float(D.v[blk]), n, lh, x4);
+#endif
       }
     }
     F32 O = F32(pc.a6);
     for (uint r = 0; r < NR; r++) {
-      float v = subgroupClusteredAdd(acc[r], TPR);
-      uint row = row0 + r;
-      if (lane == 0 && row < pc.u0) {
-        if (KS > 1) O.v[slice * pc.u0 + row] = v;
-        else O.v[row] = OUT_ADD ? O.v[row] + v : v;
+      for (uint col = 0; col < NC; col++) {  // column col: output row col * rows; partials [KS][NC][rows]
+        float v = subgroupClusteredAdd(acc[r * NC + col], TPR);
+        uint row = row0 + r, o = col * pc.u0 + row;
+        if (lane == 0 && row < pc.u0) {
+          if (KS > 1) O.v[slice * NC * pc.u0 + o] = v;
+          else O.v[o] = OUT_ADD ? O.v[o] + v : v;
+        }
       }
     }
   }

@@ -135,9 +135,9 @@ struct Engine {
   Gguf g; Buf weights, kv, act, host, rb; uint32_t maxctx; std::string name;
   std::vector<Layer> L; Mat embd, head; uint64_t out_norm, rope_a;
   // architecture details: RMS eps, NEOX vs adjacent RoPE pairs, QK norm, per-pair RoPE frequency, RoPE magnitude, BOS
-  float eps = 1e-6f, rope_mscale = 1.0f; bool neox = false, qknorm = false; std::vector<float> rope_freq; int bos = -1;
+  float eps = 1e-6f, rope_mscale = 1.0f; bool neox = false, qknorm = false; std::vector<float> rope_freq; int bos = -1, eos = -1;
   float* rb_logits = nullptr;  // cached-RAM copy of the logits (check / kld modes)
-  uint64_t x, q, k, v, att, ffn, opart, mlpart, partial, logits_a, state_a; float* logits; uint32_t* state;
+  uint64_t x, q, k, v, att, ffn, opart, mlpart, partial, logits_a, state_a; float* logits; uint32_t* state; uint64_t vout_a; uint32_t* vout;
   static constexpr uint32_t SPLITS = 16;  // flash-decoding position splits per KV head
   std::map<std::string, VkPipeline> P;
   VkCommandPool pool; VkCommandBuffer cb;
@@ -219,6 +219,7 @@ struct Engine {
       die("attention temperature scaling would be active within the context: not supported");
     neox = arch == "qwen3"; qknorm = g.has("blk.0.attn_q_norm.weight");
     if (g.getn("tokenizer.ggml.add_bos_token", 0)) bos = g.getn("tokenizer.ggml.bos_token_id");
+    eos = g.getn("tokenizer.ggml.eos_token_id", -1);
     // RoPE as ggml computes it, folded into one frequency per pair: base^(-2i/d), divided by llama3 rope_freqs,
     // with YaRN's interpolation/extrapolation ramp. Magnitude scale cancels to 1 for the YaRN settings llama.cpp uses here.
     float base = g.getn(key("rope.freq_base"), 10000), theta_scale = powf(base, -2.0f / HD), fs = 1.0f, ext = 0.0f, c0 = 0, c1 = 0;
@@ -255,11 +256,12 @@ struct Engine {
     size_t total = used; weights = alloc(total, BAR); build();  // write
     munmap(g.map, g.size);
     kv = alloc((size_t)2 * NL * NKV * maxctx * HD * 2, DEV);
-    act = alloc(((size_t)4 * D + 2 * NH * HD + 2 * NKV * HD + F + SPLITS * NH * (HD + 2) + 8 * D) * 4 + 16 * 256, BAR);
+    act = alloc(((size_t)4 * D + 2 * NH * HD + 2 * NKV * HD + F + SPLITS * NH * (HD + 2) + 64 * D) * 4 + 16 * 256, BAR);
     size_t o = 0; auto carve = [&](size_t n) { uint64_t a = act.addr + o; o += (n * 4 + 255) / 256 * 256; return a; };
-    x = carve(D); q = carve(NH * HD); k = carve(NKV * HD); v = carve(NKV * HD); att = carve(NH * HD); ffn = carve(F); opart = carve(SPLITS * NH * HD); mlpart = carve(SPLITS * NH * 2); partial = carve(8 * D);
-    host = alloc(NV * 4 + (maxctx + 8) * 4, BAR);
+    x = carve(D); q = carve(NH * HD); k = carve(NKV * HD); v = carve(NKV * HD); att = carve(NH * HD); ffn = carve(F); opart = carve(SPLITS * NH * HD); mlpart = carve(SPLITS * NH * 2); partial = carve(64 * D);  // K-split partial sums: [KS][NC][rows], KS * NC <= 64
+    host = alloc(NV * 4 + (maxctx + 8) * 4 + 64, BAR);
     logits_a = host.addr; logits = (float*)host.map; state_a = host.addr + NV * 4; state = (uint32_t*)(host.map + NV * 4);
+    vout_a = state_a + (maxctx + 8) * 4; vout = state + maxctx + 8;  // verify: argmax per row
     fprintf(stderr, "weights %.1f MiB, KV cache %.1f MiB (ctx %u)\n", total / 1048576.0, kv.size / 1048576.0, maxctx);
   }
 
@@ -432,7 +434,7 @@ struct Engine {
   // ---- Prefill (Step 3): the prompt in micro-batches of up to UB tokens, int8 GEMMs ----
   static constexpr uint32_t UB = 512, LOGROWS = 64;
   uint32_t gtm = getenv("OURS_GTILE") ? getenv("OURS_GTILE")[0] - '0' : 4, gtn = getenv("OURS_GTILE") ? getenv("OURS_GTILE")[2] - '0' : 4;  // GEMM micro-tile, e.g. 4x8  // LOGROWS: rows per all-logits slice (check / kld)
-  Buf pf{}, pfl{}; uint64_t PX = 0, PQ8, PD8, PS8, PQ, PK, PV, PATT, PG, PU, PLOG;
+  Buf pf{}, pfl{}; uint64_t PX = 0, PS16, PQ8, PD8, PS8, PQ, PK, PV, PATT, PG, PU, PLOG;
   VkCommandPool ppool = VK_NULL_HANDLE; VkCommandBuffer pcb; std::vector<VkCommandBuffer> pcbs; uint32_t pci = 0;
   static const char* ty(uint32_t type) { return type == GGML_Q6_K ? "q6k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k"; }
   void pf_init() {
@@ -441,9 +443,9 @@ struct Engine {
     size_t n = 0; auto sz = [&](size_t b) { size_t o = n; n += (b + 255) / 256 * 256; return o; };
     size_t oX = sz((size_t)UB * D * 4), oQ8 = sz((size_t)UB * Kmax), oD8 = sz((size_t)UB * Kmax / 8), oS8 = sz((size_t)UB * Kmax / 8),
            oQ = sz((size_t)UB * NH * HD * 4), oK = sz((size_t)UB * NKV * HD * 4), oV = sz((size_t)UB * NKV * HD * 4), oA = sz((size_t)UB * NH * HD * 4),
-           oG = sz((size_t)UB * F * 4), oU = sz((size_t)UB * F * 4), oL = sz((size_t)LOGROWS * NV * 4);
+           oG = sz((size_t)UB * F * 4), oU = sz((size_t)UB * F * 4), oL = sz((size_t)LOGROWS * NV * 4), o16 = sz((size_t)VMAX * Kmax / 16 * 4);
     pf = alloc(n, DEV); uint64_t b = pf.addr;
-    PX = b + oX; PQ8 = b + oQ8; PD8 = b + oD8; PS8 = b + oS8; PQ = b + oQ; PK = b + oK; PV = b + oV; PATT = b + oA; PG = b + oG; PU = b + oU; PLOG = b + oL;
+    PX = b + oX; PQ8 = b + oQ8; PD8 = b + oD8; PS8 = b + oS8; PQ = b + oQ; PK = b + oK; PV = b + oV; PATT = b + oA; PG = b + oG; PU = b + oU; PLOG = b + oL; PS16 = b + o16;
     VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     VK(vkCreateCommandPool(dev, &ci, nullptr, &ppool));
     pcbs.resize(96);  // one submission per layer: the kernel resets the GPU when a single job runs longer than ~2 s
@@ -458,8 +460,8 @@ struct Engine {
   }
   static std::string gk(const Mat& m, bool add) { return std::string("gemm_") + ty(m.type) + std::to_string(m.K) + (add ? "a" : "w"); }
   static std::string qk(uint32_t K, uint32_t mode) { return "quant" + std::to_string(K) + "_" + std::to_string(mode); }
-  void quant(uint32_t K, uint32_t mode, uint64_t in, uint64_t b, uint32_t T) {
-    PC p{}; p.a[0] = in; p.a[1] = b; p.a[2] = PQ8; p.a[3] = PD8; p.a[4] = PS8; p.f0 = eps; dispatch(qk(K, mode), T, p);
+  void quant(uint32_t K, uint32_t mode, uint64_t in, uint64_t b, uint32_t T, bool s16 = false) {  // s16: also per-16 sums (T <= VMAX)
+    PC p{}; p.a[0] = in; p.a[1] = b; p.a[2] = PQ8; p.a[3] = PD8; p.a[4] = PS8; p.a[5] = s16 ? PS16 : 0; p.f0 = eps; dispatch(qk(K, mode), T, p);
   }
   void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo) {
     PC p{}; p.a[0] = m.a0; p.a[1] = m.a1; p.a[2] = m.a2; p.a[3] = PQ8; p.a[4] = PD8; p.a[5] = PS8; p.a[6] = out; p.u0 = m.rows; p.u1 = T; p.u2 = ldo;
@@ -548,6 +550,94 @@ struct Engine {
     });
     return (const float*)pfl.map;
   }
+
+  // ---- Speculative decoding (Step 4): verify up to VMAX tokens in one pass ----
+  // Batched matvec: NC input columns (tokens) per weight read. Input [NC][K], output [NC][rows] (see matvec shaders).
+  static constexpr uint32_t VMAX = 8;
+  // Input: the last quant(..., s16 = true) (PQ8 / PD8 / PS16), so norms and SiLU are already applied.
+  void mvb(const Mat& m, int mode, uint64_t out, uint32_t nc, const Mat* m2 = nullptr) {
+    std::string k = key(m.type, m.K, mode), kb = k + "_n" + std::to_string(nc);
+    Cfg c = cfg[k];
+    // LDS holds the int8 input of all columns (K / KS * 11/8 bytes each): split K further for add-out kinds to keep it small
+    while (nc * m.K / c.ks * 11 / 8 > 32768 && mode == 1 && m.K % (256 * c.ks * 2) == 0 && c.ks * 2 * nc <= 64) c.ks *= 2;
+    if (c.nr * nc > 8) c.nr = 1;
+    if (!P.count(kb)) {
+      std::string ty = k.substr(0, 3);
+      P[kb] = pipe("matvec_" + ty + "_t" + std::to_string(c.tpr) + (ty[2] == 'k' ? "_q8" : ""), {c.wg, m.K, 0, c.nr, false, mode == 2, mode == 1, c.ks, c.rb, nc, true});
+    }
+    bool q6 = m.type == GGML_Q6_K; PC pc{};
+    pc.a[0] = m.a0; pc.a[1] = m.a1; pc.a[2] = q6 ? m.a2 : (m2 ? m2->a0 : 0); pc.a[3] = m2 ? m2->a1 : 0;
+    pc.a[4] = PQ8; pc.a[5] = PD8; pc.a[8] = PS16; pc.a[6] = out; pc.u0 = m.rows;
+    uint32_t per = c.wg / c.tpr * c.nr * c.rb, groups = (m.rows + per - 1) / per;
+    if (c.ks > 1) {
+      pc.a[6] = partial; dispatch(kb, groups * c.ks, pc); barrier();
+      PC r{}; r.a[0] = partial; r.a[1] = out; r.u0 = m.rows * nc; r.u1 = c.ks; dispatch("add_partials", (m.rows * nc + 255) / 256, r);
+    } else dispatch(kb, groups, pc);
+  }
+  std::map<uint32_t, VkCommandBuffer> vcb; std::map<uint32_t, VkQueryPool> vprof; std::map<uint32_t, std::vector<std::string>> vstage;  // pre-recorded verify pass per token count
+  VkCommandBuffer verify_cb(uint32_t T) {
+    if (vcb.count(T)) return vcb[T];
+    if (!q8) die("verify needs the int8 matvec path");
+    pf_init();
+    VkCommandBuffer c; VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VK(vkAllocateCommandBuffers(dev, &ai, &c));
+    std::swap(cb, c); VkQueryPool q0 = qp; qp = VK_NULL_HANDLE; stage.clear(); cur.clear();
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+    VK(vkBeginCommandBuffer(cb, &bi));
+    if (getenv("OURS_VPROF")) {  // per-stage timestamps of this pass (read by vbench)
+      VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 1024; VK(vkCreateQueryPool(dev, &qi, nullptr, &qp));
+      vprof[T] = qp; vkCmdResetQueryPool(cb, qp, 0, 1024); vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 0);
+    }
+    barrier();
+    PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; dispatch("embed", T, e); barrier();
+    const uint64_t kvl = (uint64_t)NKV * maxctx * HD * 2;
+    for (uint32_t l = 0; l < NL; l++) {
+      const Layer& y = L[l];
+      quant(D, 1, PX, y.attn_norm, T, true); barrier();
+      mvb(y.q, 0, PQ, T); mvb(y.k, 0, PK, T); mvb(y.v, 0, PV, T); barrier();
+      PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * l) * kvl; r.a[6] = kv.addr + (2 * l + 1) * kvl;
+      r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
+      dispatch("qk_rope", NH + 2 * NKV, r, T); barrier();
+      PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = T;
+      dispatch("attn_prefill", NKV, a, (T + 3) / 4); barrier();
+      quant(NH * HD, 0, PATT, 0, T, true); barrier();
+      mvb(y.o, 1, PX, T); barrier();
+      quant(D, 1, PX, y.ffn_norm, T, true); barrier();
+      mvb(y.gate, 2, PG, T, &y.up); barrier();
+      quant(F, 0, PG, 0, T, true); barrier();
+      mvb(y.down, 1, PX, T); barrier();
+    }
+    quant(D, 1, PX, out_norm, T, true); barrier();
+    mvb(head, 0, PLOG, T); barrier();
+    PC am{}; am.a[0] = PLOG; am.a[1] = vout_a; am.u0 = NV; am.u1 = 1; dispatch("argmax", 1, am, T); barrier();
+    VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
+    VK(vkEndCommandBuffer(cb));
+    std::swap(cb, c); qp = q0; vstage[T] = stage; stage.clear(); cur.clear();
+    return vcb[T] = c;
+  }
+  // Runs tokens toks[0..T) at positions pos.. and returns the greedy pick after each (vout[0..T)). KV rows past what
+  // the caller accepts are simply overwritten later. Afterwards state[1] = pos (the caller feeds or verifies next).
+  const uint32_t* verify(const int32_t* toks, uint32_t T, uint32_t pos) {
+    VkCommandBuffer c = verify_cb(T);
+    std::swap(cb, scb_v);
+    if (!vpool) {
+      VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+      VK(vkCreateCommandPool(dev, &ci, nullptr, &vpool));
+      VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, vpool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+      VK(vkAllocateCommandBuffers(dev, &ai, &cb));
+    }
+    VK(vkResetCommandBuffer(cb, 0));
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK(vkBeginCommandBuffer(cb, &bi));
+    set_state(&pos, 1, 1); set_state((const uint32_t*)toks, 2 + pos, T);
+    VK(vkEndCommandBuffer(cb));
+    VkCommandBuffer both[2] = {cb, c}; std::swap(cb, scb_v);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 2; si.pCommandBuffers = both;
+    VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
+    return vout;
+  }
+  VkCommandPool vpool = VK_NULL_HANDLE; VkCommandBuffer scb_v = VK_NULL_HANDLE;
 };
 
 static void init_vulkan() {
@@ -736,6 +826,83 @@ int main(int argc, char** argv) {
     std::sort(ts.begin(), ts.end()); double dt = ts[ts.size() / 2];
     printf("{\"n_prompt\": %u, \"seconds\": %.4f, \"tok_s\": %.2f, \"next_token\": %u}\n", np, dt, np / dt, e.state[0]);
     if (!e.pfprof.empty()) { double tot = 0; for (auto& [k, v] : e.pfprof) tot += v; for (auto& [k, v] : e.pfprof) fprintf(stderr, "%-40s %9.2f ms  %5.1f%%\n", k.c_str(), v / (reps + 1), 100 * v / tot); }
+  } else if (cmd == "gen") {  // ours gen <model> <prompt.tok> <n_gen> [spec]: greedy generation from a token-id file;
+    // spec 1: n-gram prompt-lookup drafts (OURS_DRAFT = max draft tokens, default 7) checked by verify()
+    std::vector<int32_t> h; { FILE* f = fopen(argv[3], "r"); if (!f) die("no prompt file"); int t; while (fscanf(f, "%d", &t) == 1) h.push_back(t); fclose(f); }
+    uint32_t ng = atoi(argv[4]); bool spec = argc > 5 && atoi(argv[5]);
+    uint32_t kmax = getenv("OURS_DRAFT") ? atoi(getenv("OURS_DRAFT")) : 7, nmin = getenv("OURS_NGRAM_MIN") ? atoi(getenv("OURS_NGRAM_MIN")) : 2, nmax = 4;
+    kmax = std::min(kmax, Engine::VMAX - 1);
+    bool stop_eos = !getenv("OURS_NO_EOS");
+    uint32_t np = h.size(); if (np + ng + Engine::VMAX > e.maxctx) die("prompt + n_gen > max ctx");
+    double tp = now(); e.prefill(h.data(), np, 0); tp = now() - tp;
+    // Draft = the tokens that followed the most recent earlier occurrence of the longest matching suffix (n = nmax..nmin).
+    auto lookup = [&](std::vector<int32_t>& d, uint32_t k) -> int {
+      d.clear();
+      for (int n = nmax; n >= (int)nmin; n--) {
+        if (h.size() < (size_t)n + 1) continue;
+        const int32_t* suf = &h[h.size() - n];
+        for (int i = (int)h.size() - n - 1; i >= 0; i--)
+          if (std::equal(suf, suf + n, &h[i])) { size_t st = i + n; d.assign(h.begin() + st, h.begin() + std::min(h.size(), st + k)); return n; }
+      }
+      return 0;
+    };
+    // Adaptive draft length: alpha[n] = running chance that a draft token from an n-token match is accepted (given the
+    // ones before it were); cost[T] = running wall time of a pass over T tokens. Pick the length with the best
+    // expected tokens per second; 0 = plain decode step. Skipped steps let alpha drift back up, so drafting is re-tried.
+    double alpha[8] = {0, 0.3, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VMAX + 1] = {0};
+    auto pick = [&](int n, uint32_t avail) -> uint32_t {
+      if (!cost[1]) return std::min(avail, 1u);
+      uint32_t best = 0; double bestr = 1.0 / cost[1], e = 0, a = 1;
+      for (uint32_t k = 1; k <= avail; k++) {
+        a *= alpha[n]; e += a;
+        double c = cost[k + 1] ? cost[k + 1] : cost[1] * (1 + 0.15 * k);
+        if ((1 + e) / c > bestr) { bestr = (1 + e) / c; best = k; }
+      }
+      return best;
+    };
+    auto ema = [](double& v, double x, double w) { v = v ? v + w * (x - v) : x; };
+    int32_t tok = e.state[0]; uint32_t pos = np, made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0;
+    std::vector<int32_t> d, in;
+    double t = now();
+    while (made < ng && !(stop_eos && tok == e.eos)) {
+      h.push_back(tok); made++;
+      if (made >= ng) break;
+      int n = spec ? lookup(d, std::min(kmax, ng - made)) : 0;
+      if (n) { uint32_t k = pick(n, d.size()); if (!k) alpha[n] += (0.5 - alpha[n]) * 0.03; d.resize(k); }
+      steps++;
+      double ts = now();
+      if (d.empty()) { e.feed(tok, pos); pos++; tok = e.state[0]; ema(cost[1], now() - ts, 0.1); continue; }
+      in.assign(1, tok); in.insert(in.end(), d.begin(), d.end());
+      const uint32_t* o = e.verify(in.data(), in.size(), pos);
+      ema(cost[in.size()], now() - ts, 0.2);
+      uint32_t a = 0; while (a < d.size() && o[a] == (uint32_t)d[a]) a++;
+      // each draft token tried is one Bernoulli trial: accepted ones succeed, the first rejected one fails
+      for (uint32_t i = 0; i < std::min<uint32_t>(a + 1, d.size()); i++) alpha[n] += ((i < a ? 1.0 : 0.0) - alpha[n]) * 0.1;
+      vsteps++; drafted += d.size(); accepted += a;
+      for (uint32_t i = 0; i < a && made < ng; i++) { h.push_back(d[i]); made++; if (stop_eos && d[i] == e.eos) { tok = e.eos; break; } }
+      if (tok == e.eos && stop_eos) break;
+      pos += a + 1; tok = o[a];
+    }
+    double dt = now() - t;
+    if (const char* of = getenv("OURS_OUT")) { FILE* f = fopen(of, "w"); for (size_t i = np; i < h.size(); i++) fprintf(f, "%d\n", h[i]); fclose(f); }
+    // tok_s: tokens made after the prefill's own first token, over the decode time
+    printf("{\"n_prompt\": %u, \"n_gen\": %u, \"prefill_s\": %.4f, \"seconds\": %.4f, \"tok_s\": %.2f, \"steps\": %u, \"verify_steps\": %u, \"drafted\": %u, \"accepted\": %u}\n",
+           np, made, tp, dt, (made - 1) / dt, steps, vsteps, drafted, accepted);
+  } else if (cmd == "vbench") {  // ours vbench <model> <ctx>: time of one verify pass per token count (vs one decode step)
+    uint32_t np = atoi(argv[3]); std::vector<int32_t> toks(np + Engine::VMAX); for (uint32_t i = 0; i < toks.size(); i++) toks[i] = (i * 7919u + 13u) % (NV - 1000);
+    e.prefill(toks.data(), np, 0);
+    for (uint32_t T = 1; T <= Engine::VMAX; T++) {
+      std::vector<double> ts;
+      for (int r = 0; r < 12; r++) { double t = now(); if (T == 1) e.feed(toks[np], np); else e.verify(&toks[np], T, np); ts.push_back(now() - t); }
+      std::sort(ts.begin(), ts.end());
+      printf("T=%u  %.2f ms\n", T, ts[ts.size() / 2] * 1e3);
+      if (e.vprof.count(T)) {
+        auto& st = e.vstage[T]; std::vector<uint64_t> q(st.size() + 1); VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(phys, &pr);
+        VK(vkGetQueryPoolResults(dev, e.vprof[T], 0, q.size(), q.size() * 8, q.data(), 8, VK_QUERY_RESULT_64_BIT));
+        std::map<std::string, double> sum; for (size_t i = 0; i < st.size(); i++) sum[st[i]] += (q[i + 1] - q[i]) * pr.limits.timestampPeriod / 1e3;
+        for (auto& [k, v] : sum) printf("   %-44s %8.1f us\n", k.c_str(), v);
+      }
+    }
   } else if (cmd == "bench") {
     uint32_t np = atoi(argv[3]), ng = atoi(argv[4]);
     for (uint32_t i = 0; i < np; i++) e.feed(1000 + i, i);  // v1 prefill = decode steps
