@@ -1,0 +1,33 @@
+{
+ "engine": "llamacpp",
+ "config": "plain",
+ "rep": 0,
+ "cold_start_s": 2.1700477600097656,
+ "cooldown_s": 4.002448558807373,
+ "turns": [
+  {
+   "ttft_s": 0.5712006092071533,
+   "decode_tok_s": 41.8286242176968,
+   "completion_tokens": 102,
+   "prompt_tokens": 275
+  },
+  {
+   "ttft_s": 0.1100766658782959,
+   "decode_tok_s": 43.67745077134399,
+   "completion_tokens": 22,
+   "prompt_tokens": 396
+  },
+  {
+   "ttft_s": 0.1030571460723877,
+   "decode_tok_s": 42.71341081026212,
+   "completion_tokens": 32,
+   "prompt_tokens": 438
+  },
+  {
+   "ttft_s": 0.10639238357543945,
+   "decode_tok_s": 41.280976317946745,
+   "completion_tokens": 135,
+   "prompt_tokens": 495
+  }
+ ]
+}

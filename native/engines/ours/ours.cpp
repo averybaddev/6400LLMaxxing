@@ -737,6 +737,7 @@ struct Generator {
   Engine& e; Engine* dm = nullptr; uint32_t spec, kmax, nmin, nmax = 4;
   std::vector<int32_t> h;  // tokens; KV of positions < kvn is valid (h[kvn] is the next token to run, if any)
   uint32_t kvn = 0, dpos = 0;  // dpos: draft model's valid KV positions
+  bool lazy_draft = false;
   double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VMAX + 1] = {0}, dcost = 0;
   struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; };
 
@@ -788,9 +789,9 @@ struct Generator {
     if (m <= Engine::VMAX) ema(dcost, (now() - t0) / k, 0.2);  // a long catch-up is a one-off, not a per-token cost
   }
   // One pass per draft length before the first generation (KV rows written past the history are rewritten before use).
-  void calibrate(int32_t tok, uint32_t pos) {
+  void calibrate(int32_t tok, uint32_t pos, int reps = 2) {
     std::vector<int32_t> cal(Engine::VMAX, tok);
-    for (int r = 0; r < 2; r++) {
+    for (int r = 0; r < reps; r++) {
       double t1 = now(); e.feed(tok, pos); cost[1] = now() - t1;
       for (uint32_t T = 2; T <= kmax + 1; T++) { t1 = now(); e.verify(cal.data(), T, pos); cost[T] = now() - t1; }
       if (dm) { t1 = now(); dm->feed(tok, pos); dm->steps(3); dcost = (now() - t1) / 4; }
@@ -803,7 +804,10 @@ struct Generator {
     uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;  // reuse the KV cache for the common prefix
     st.cached = c; h.assign(prompt.begin(), prompt.end());
     double tp = now(); e.prefill(h.data() + c, np - c, c);
-    if (dm) { uint32_t dc = std::min(dpos, c); dm->prefill(h.data() + dc, np - dc, dc, false); dpos = np; }  // draft KV joins the prompt (counted as prefill)
+    if (dm) dpos = std::min(dpos, c);
+    // eager: the draft model's KV joins the prompt now (counted as prefill, as llama.cpp does); lazy (server): it catches up
+    // on its first draft, after the first token is out
+    if (dm && !lazy_draft) { dm->prefill(h.data() + dpos, np - dpos, dpos, false); dpos = np; }
     st.prefill_s = now() - tp;
     int32_t tok = e.state[0]; uint32_t pos = np;
     if (spec && !cost[1]) calibrate(tok, pos);
@@ -849,7 +853,10 @@ struct Generator {
     uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;
     st.cached = c; h.assign(prompt.begin(), prompt.end());
     double tp = now(); e.prefill(h.data() + c, np - c, c);
-    if (dm) { uint32_t dc = std::min(dpos, c); dm->prefill(h.data() + dc, np - dc, dc, false); dpos = np; }  // draft KV joins the prompt (counted as prefill)
+    if (dm) dpos = std::min(dpos, c);
+    // eager: the draft model's KV joins the prompt now (counted as prefill, as llama.cpp does); lazy (server): it catches up
+    // on its first draft, after the first token is out
+    if (dm && !lazy_draft) { dm->prefill(h.data() + dpos, np - dpos, dpos, false); dpos = np; }
     st.prefill_s = now() - tp;
     std::mt19937_64 rng(seed); std::vector<std::pair<float, int32_t>> cand;
     auto sample = [&](const float* lo) {
@@ -1092,7 +1099,8 @@ int main(int argc, char** argv) {
     }
   } else if (cmd == "bench") {
     uint32_t np = atoi(argv[3]), ng = atoi(argv[4]);
-    for (uint32_t i = 0; i < np; i++) e.feed(1000 + i, i);  // v1 prefill = decode steps
+    std::vector<int32_t> pt(np); for (uint32_t i = 0; i < np; i++) pt[i] = 1000 + i;
+    if (np > 1) e.prefill(pt.data(), np, 0); else e.feed(pt[0], 0);  // context depth np before generating
     e.steps(4);  // warm-up generation
     double t = now(); e.steps(ng); double dt = now() - t;
     printf("{\"n_prompt\": %u, \"n_gen\": %u, \"seconds\": %.4f, \"tok_s\": %.2f, \"final_pos\": %u}\n", np, ng, dt, ng / dt, e.state[1]);

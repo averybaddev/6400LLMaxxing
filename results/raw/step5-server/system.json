@@ -1,0 +1,20 @@
+{
+ "host": "localai-machine",
+ "kernel": "7.3.0-15-generic",
+ "perf_level": "high",
+ "power_cap_w": 43.0,
+ "vram_total_mib": 4080,
+ "vram_free_mib": 4020,
+ "ram_available_mib": 21181,
+ "mesa": "Mesa 26.2.4-1ubuntu1",
+ "gpu": {
+  "t": 1797097330.4842725,
+  "power_w": 11.0,
+  "edge_c": 48.0,
+  "junction_c": 50.0,
+  "sclk_mhz": 0,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ }
+}

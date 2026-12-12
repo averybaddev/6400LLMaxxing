@@ -6,7 +6,9 @@ OURS_CTX=4096 build/native/engines/ours/ours-server serve <model.gguf> [--port 8
 ```
 
 - `--spec`: 0 plain decoding, 1 n-gram prompt lookup, 2 draft model, 3 both (each step uses whichever source the
-  running acceptance rates say pays more). Default: 1, or 3 when `--draft` (a model with the same tokenizer) is given. Speculation is exact: greedy output is what plain greedy
+  running acceptance rates say pays more). Default: 1, or 3 when `--draft` (a model with the same tokenizer) is given.
+  In chat (short turns after a long first prompt) mode 1 measured best (`results/raw/step5-server3`): the draft model
+  first has to catch up on the prompt; mode 3 pays off on long free-form answers. Speculation is exact: greedy output is what plain greedy
   decoding gives (up to float rounding near ties).
 - Context: `OURS_CTX` (default 4096). `OURS_KV8=1`: int8 KV cache (half the memory; needed for Qwen3-8B at 4096).
 - Binds 127.0.0.1 by default. One generation at a time; a new request reuses the KV cache for the prefix it shares with

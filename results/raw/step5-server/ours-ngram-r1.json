@@ -1,0 +1,33 @@
+{
+ "engine": "ours",
+ "config": "ngram",
+ "rep": 1,
+ "cold_start_s": 1.9089527130126953,
+ "cooldown_s": 4.0025718212127686,
+ "turns": [
+  {
+   "ttft_s": 0.9372179508209229,
+   "decode_tok_s": 62.12758496031091,
+   "completion_tokens": 102,
+   "prompt_tokens": 275
+  },
+  {
+   "ttft_s": 0.11173415184020996,
+   "decode_tok_s": 44.79341568139042,
+   "completion_tokens": 22,
+   "prompt_tokens": 396
+  },
+  {
+   "ttft_s": 0.11202812194824219,
+   "decode_tok_s": 48.61424776461483,
+   "completion_tokens": 32,
+   "prompt_tokens": 438
+  },
+  {
+   "ttft_s": 0.11400055885314941,
+   "decode_tok_s": 51.177247510308305,
+   "completion_tokens": 120,
+   "prompt_tokens": 495
+  }
+ ]
+}

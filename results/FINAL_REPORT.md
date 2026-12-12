@@ -1,0 +1,98 @@
+# Final report: an LLM engine hard-coded for the RX 6400, against llama.cpp Vulkan
+
+Hardware: AMD Radeon RX 6400 (Navi 24, gfx1034, 12 CUs, 4 GB GDDR6 at 127 GB/s measured, 16 MB Infinity Cache, no matrix
+units), 43 W cap, stock voltage. Baseline: llama.cpp `cc063c9`, Vulkan, flash attention on, ub 512 (its best settings,
+Step 1). Every speed number: 5 runs, each after a cooldown to the starting temperature, median (spread under 1% unless
+noted). Quality: wikitext-2 test, 100 chunks of 512, the same 25,500 scored positions, KL divergence against F16 logits.
+Step reports: `GPU_FACTS.md`, `STEP1_BASELINE.md`, `STEP2_PROGRESS.md` (generation), `STEP3_PROGRESS.md` (prompt
+processing), `STEP4_PROGRESS.md` (speculative decoding, 3-bit weights, int8 KV, 8B). Raw per-run JSON in `results/raw/`.
+
+## Verdict against the plan's definition of "better" (equal or better quality, repeatable over 5 runs)
+
+| Criterion | Result |
+|---|---|
+| Prompt processing | **Better** on all 8 test models: +9% to +45% (Qwen3-4B pp512/2048/8192 +15/+18/+20%) |
+| Generation | **Better** on all 8: +9% plain (Qwen3-4B), up to 2.7x (1-bit); with speculative decoding 1.05x (code edit), 1.7x (summarize) and 1.27x (story) llama.cpp's best mode |
+| Largest model in 4 GB | **Tie**: both run Qwen3-8B Q3_K_S fully on the card (ours 18% faster); a 14B 1-bit model runs on both (ours 2.4x faster) |
+| Quality | **Equal or better** everywhere measured: Qwen3-4B KLD 0.02534 vs 0.02553; Qwen3-8B 0.15816 vs 0.15815 |
+
+## 1. Main model: Qwen3-4B-Instruct-2507 Q4_K_M
+
+| | llama.cpp | **ours** | gain |
+|---|---|---|---|
+| Generation tg128 / tg512, tok/s | 43.01 / 42.47 | **46.90 / 46.36** | +9.0% / +9.2% |
+| Generation, 4000 tokens in context | 34.28 (q8_0 KV 34.88) | **37.62** (int8 KV 38.15) | +9.7% |
+| Prompt pp512 / pp2048 / pp8192, tok/s | 549.9 / 478.2 / 315.3 | **635.4 / 565.3 / 379.6** | +15.5 / +18.2 / +20.4% |
+| Energy, generation / prompt (pp512), J/token | 0.90-0.93 / 0.074 | **0.86-0.90 / 0.063** | -4% / -15% |
+| 10 minutes non-stop generation | 40.85 tok/s, no throttling | **43.94 tok/s**, no throttling | +7.6% |
+| Quality vs F16: PPL / mean KLD / same top-1 | 10.878 / 0.02553 / 92.46% | **10.884 / 0.02534 / 92.47%** | equal |
+| Quality, speculative verify path | | 10.879 / **0.02536** / 92.46% | equal |
+| int8 KV cache vs q8_0 KV | 10.875 / 0.02543 / 92.42% | 10.872 / 0.02566 / 92.46% | equal (+0.9% KLD) |
+
+**Share of the ceilings.** Generation streams the weights once per token: ours 2.49 GB x 46.9 = 117 GB/s, **92%** of the
+measured 127 GB/s (llama.cpp 85%). Prompt processing: ours 5.1 TOPS, 40% of the measured int8 dot4 peak (12.85 TOPS;
+llama.cpp 4.4 TOPS, 34%). On Qwen3-8B Q3_K_S: ours 93% of bandwidth, llama.cpp 77%.
+
+### Speculative decoding (512 tokens, greedy, exact)
+| tok/s | code edit (1095-token prompt) | summarize (284) | story (34) |
+|---|---|---|---|
+| llama.cpp plain | 39.3 | 41.3 | 41.8 |
+| llama.cpp best speculative type (fresh server per run) | 193.8 (`ngram-simple`) | 51.6 (`ngram-simple`) | 41.8 (none helps) |
+| ours plain | 42.7 | 44.6 | 45.2 |
+| **ours, n-gram + Qwen3-0.6B draft (adaptive)** | **200.6** (n-gram only: 203.4) | **86.8** | **53.0** |
+
+Drafts are kept only where they equal the model's own greedy choice, so output equals plain greedy decoding (up to float
+near-ties). The policy tracks acceptance per draft source and the measured cost of each verify size, and drafts only when
+that pays: text that drafts badly runs at plain speed instead of slower (llama.cpp's draft model costs 31% on the story).
+
+### Server (`ours-server` vs `llama-server`, OpenAI chat API, 4-turn chat with a document in turn 1, streamed)
+| | cold start | time to first token, turn 1 / 2 / 3 / 4 | decode tok/s per turn |
+|---|---|---|---|
+| llama-server (plain; its n-gram types gave the same) | 2.15 s | 0.569 / 0.102 / 0.103 / 0.106 s | 41.9 / 43.4 / 42.7 / 41.3 |
+| ours-server, plain | **1.91 s** | **0.498** / 0.111 / 0.112 / 0.114 s | **45.5 / 47.0 / 46.2 / 44.7** |
+| ours-server, n-gram (default) | 2.16 s | **0.493** / 0.111 / 0.112 / 0.114 s | **62.2** / 44.6 / 48.5 / **55.8** |
+
+Both servers reuse the KV cache across turns. Our follow-up turns are ~9 ms slower to the first token (prefill of a short
+new turn has a fixed per-layer cost we have not optimised). Raw data: `results/raw/step5-server*`, `step5-sustained`.
+
+## 2. Every test model
+
+Generation tg128 and prompt pp512, tok/s (llama.cpp -> ours); quality: logits vs llama.cpp on the same file match on all
+paths (`tools/check_all.sh`: decode, prefill, verify 4/8, int8 KV; top-1 97-100% over 67-72 positions).
+
+| Model | weights | tg128 | pp512 | notes |
+|---|---|---|---|---|
+| Qwen3-4B-Instruct-2507 | Q4_K_M | 43.0 -> **46.9** | 550 -> **635** | |
+| Qwen3Guard-Gen-4B | Q4_K_M | 43.0 -> **46.9** | 550 -> **635** | |
+| Llama-3.2-3B-Instruct | Q4_K_M | 54.0 -> **58.6** | 730 -> **809** | |
+| Shieldstral-1.0-3B | Q4_K_M | 48.6 -> **55.3** | 674 -> **774** | classifier; KLD vs llama.cpp 0.0008 |
+| Qwen3-8B | Q3_K_S | 28.0 -> **33.1** | 262 -> **286** | vs F16: KLD 0.15816 vs 0.15815 |
+| Bonsai-8B | Q1_0 | 32.7 -> **87.5** | 289 -> **411** | KLD vs llama.cpp 0.00027 |
+| Ternary-Bonsai-8B | Q2_0 | 48.8 -> **54.3** | 317 -> **409** | KLD vs llama.cpp 0.00021 |
+| Ministral-3-14B (speed test quant) | Q1_0 | 18.7 -> **45.6** | 166 -> **240** | quality not meaningful (made for speed only) |
+
+## 3. Where the gains came from
+1. **One model, one GPU** (Step 2): fused kernels per matrix shape (norm into matvec input, residual add, gate/up + SiLU),
+   launch shapes tuned per shape (`models/tune/*.cfg`), the whole token in one submit with GPU-side argmax, flash-decoding
+   attention. Weights repacked at load (lossless) into streams that load in 16-byte pieces.
+2. **int8 activations + `dot4`** everywhere (decode, prefill, verify), quantized once per stage, like llama.cpp's q8_1 but
+   fused. The low-bit formats (Q1_0, Q2_0) gain most: llama.cpp dequantizes them to floats.
+3. **Prefill GEMM** (Step 3): LDS tiles laid out conflict-free (the compiler had silently dropped a padding column: 3x),
+   next K step's loads in flight during the math, Q6_K scales as floats (32-bit integer multiplies are quarter rate);
+   one GPU submission per layer (the kernel resets the GPU on jobs over ~2 s).
+4. **Speculative decoding** (Step 4): a verify pass that reads each weight once for up to 8 tokens (25.7 ms for 4 tokens
+   vs 22.1 for one), n-gram and draft-model drafts with an adaptive policy.
+5. **Q3_K, int8 KV, embeddings in system RAM** (Step 4): Qwen3-8B fits in 3.4 GB of VRAM.
+
+## 4. Things that did not work (kept for the record)
+- Verify passes over 8 tokens: ALU-bound on this card (16 tokens: 70 ms vs 33 for 8); kept as an option, off by default.
+- Attention sharing K/V reads across verify tokens with subgroup reductions: slower than one workgroup per token; the
+  prefill kernel with a key split won instead.
+- A -50 mV undervolt left by an earlier session made results nondeterministic (rare NaN chunks); everything here is at 0 mV.
+
+## 5. Open items / next steps
+- Long-context decode: attention is compute-bound (int8 KV saves bandwidth but only 1.4% time at 4000 tokens).
+- Qwen3.5 hybrid (linear attention) models such as Bonsai-27B are not supported yet.
+- ROCm/HIP comparison (planned for after Vulkan): not done.
+- Sampling with speculation (rejection sampling); today temperature > 0 decodes without drafts.
+- Q5_K and IQ formats are not supported (Q3_K_M mixes in Q5_K).

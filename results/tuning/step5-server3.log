@@ -1,0 +1,12 @@
+{"engine": "ours", "config": "ngram", "rep": 0, "cold": 2.17, "ttft": [0.493, 0.112, 0.112, 0.114], "tok_s": [62.5, 45.0, 48.4, 56.0]}
+{"engine": "ours", "config": "ngram", "rep": 1, "cold": 2.16, "ttft": [0.494, 0.111, 0.112, 0.114], "tok_s": [62.2, 44.5, 47.8, 49.8]}
+{"engine": "ours", "config": "ngram", "rep": 2, "cold": 2.16, "ttft": [0.493, 0.111, 0.112, 0.114], "tok_s": [62.1, 44.7, 48.5, 50.3]}
+{"engine": "ours", "config": "ngram", "rep": 3, "cold": 2.16, "ttft": [0.494, 0.111, 0.112, 0.114], "tok_s": [62.3, 44.4, 48.7, 55.9]}
+{"engine": "ours", "config": "ngram", "rep": 4, "cold": 2.16, "ttft": [0.493, 0.111, 0.112, 0.114], "tok_s": [62.0, 44.6, 48.8, 55.8]}
+{"engine": "ours", "config": "ngram+draft", "rep": 0, "cold": 2.51, "ttft": [0.493, 0.112, 0.112, 0.114], "tok_s": [48.5, 45.0, 43.2, 59.5]}
+{"engine": "ours", "config": "ngram+draft", "rep": 1, "cold": 2.52, "ttft": [0.494, 0.111, 0.112, 0.114], "tok_s": [46.2, 45.1, 39.7, 53.0]}
+{"engine": "ours", "config": "ngram+draft", "rep": 2, "cold": 2.52, "ttft": [0.493, 0.112, 0.112, 0.114], "tok_s": [46.1, 45.4, 50.4, 56.3]}
+{"engine": "ours", "config": "ngram+draft", "rep": 3, "cold": 2.51, "ttft": [0.494, 0.112, 0.112, 0.114], "tok_s": [48.9, 40.0, 50.8, 54.9]}
+{"engine": "ours", "config": "ngram+draft", "rep": 4, "cold": 2.52, "ttft": [0.493, 0.112, 0.112, 0.114], "tok_s": [45.3, 44.8, 39.3, 55.2]}
+ours      ngram        cold 2.16s  ttft [0.493, 0.111, 0.112, 0.114]  tok/s [62.2, 44.6, 48.5, 55.8]
+ours      ngram+draft  cold 2.52s  ttft [0.493, 0.112, 0.112, 0.114]  tok/s [46.2, 45.0, 43.2, 55.2]

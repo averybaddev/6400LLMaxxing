@@ -1,0 +1,33 @@
+{
+ "engine": "llamacpp",
+ "config": "ngram-mod",
+ "rep": 2,
+ "cold_start_s": 2.1513869762420654,
+ "cooldown_s": 6.003626346588135,
+ "turns": [
+  {
+   "ttft_s": 0.5690431594848633,
+   "decode_tok_s": 41.85232405166939,
+   "completion_tokens": 102,
+   "prompt_tokens": 275
+  },
+  {
+   "ttft_s": 0.10266470909118652,
+   "decode_tok_s": 43.36376069688922,
+   "completion_tokens": 22,
+   "prompt_tokens": 396
+  },
+  {
+   "ttft_s": 0.10315752029418945,
+   "decode_tok_s": 42.662200848299875,
+   "completion_tokens": 32,
+   "prompt_tokens": 438
+  },
+  {
+   "ttft_s": 0.10596108436584473,
+   "decode_tok_s": 41.27076086486405,
+   "completion_tokens": 135,
+   "prompt_tokens": 495
+  }
+ ]
+}
