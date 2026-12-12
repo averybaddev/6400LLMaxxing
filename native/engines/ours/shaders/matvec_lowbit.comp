@@ -57,7 +57,7 @@ void main() {
     for (uint r = 0; r < NR; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
     for (uint c = lane; c < CH; c += TPR) {
       for (uint r = 0; r < NR; r++) {
-        uint b = (row0 + r) * NB + B0 + c;
+        uint b = min(row0 + r, pc.u0 - 1u) * NB + B0 + c;
         acc[r] += blk(Q.v[b], float(Dd.v[b]), c * BS);
         if (DUAL) acc2[r] += blk(Q2.v[b], float(D2.v[b]), c * BS);
       }

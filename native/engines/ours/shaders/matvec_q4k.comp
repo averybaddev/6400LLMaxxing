@@ -55,7 +55,7 @@ void main() {
       uint lb = c >> 3, b = B0 + lb, i = c & 7, j = i >> 1, x4 = (lb * 256 + 64 * j + 16 * (i & 1)) / 4;
 #ifdef Q8
       for (uint r = 0; r < NR; r++) {
-        uint blk = (row0 + r) * NB + b;
+        uint blk = min(row0 + r, pc.u0 - 1u) * NB + b;
         acc[r] += chunk8(Q.v[blk * 8 + i], H.v[blk], j, 4 * x4);
         if (DUAL) acc2[r] += chunk8(Q2.v[blk * 8 + i], H2.v[blk], j, 4 * x4);
       }
@@ -64,7 +64,7 @@ void main() {
       for (uint k = 0; k < 4; k++) { xl[k] = xs[x4 + k]; xh[k] = xs[x4 + 8 + k]; }
       float sl = dot(xl[0] + xl[1] + xl[2] + xl[3], vec4(1.0)), sh = dot(xh[0] + xh[1] + xh[2] + xh[3], vec4(1.0));
       for (uint r = 0; r < NR; r++) {
-        uint blk = (row0 + r) * NB + b;
+        uint blk = min(row0 + r, pc.u0 - 1u) * NB + b;
         acc[r] += chunk(Q.v[blk * 8 + i], H.v[blk], j, xl, xh, sl, sh);
         if (DUAL) acc2[r] += chunk(Q2.v[blk * 8 + i], H2.v[blk], j, xl, xh, sl, sh);
       }

@@ -347,11 +347,11 @@ struct Engine {
     pc.a[0] = m.a0; pc.a[1] = m.a1; pc.a[2] = q6 ? m.a2 : (m2 ? m2->a0 : 0); pc.a[3] = m2 ? m2->a1 : 0;
     pc.a[4] = in; pc.a[5] = normw; pc.a[6] = out; pc.u0 = m.rows; pc.f0 = eps;
     std::string k = key(m.type, m.K, mode); const Cfg& c = cfg[k]; uint32_t per = c.wg / c.tpr * c.nr * c.rb;
-    if (m.rows % per) die(("rows not divisible for " + k).c_str());
+    uint32_t groups = (m.rows + per - 1) / per;  // a ragged last group clamps its row reads and skips writes (vocab 151669)
     if (c.ks > 1) {  // partial sums, then fold them into the residual
-      pc.a[6] = partial; dispatch(k.c_str(), m.rows / per * c.ks, pc); barrier();
+      pc.a[6] = partial; dispatch(k.c_str(), groups * c.ks, pc); barrier();
       PC r{}; r.a[0] = partial; r.a[1] = out; r.u0 = m.rows; r.u1 = c.ks; dispatch("add_partials", (m.rows + 255) / 256, r);
-    } else dispatch(k.c_str(), m.rows / per, pc);
+    } else dispatch(k.c_str(), groups, pc);
   }
 
   void record(bool profile = false, bool readback = false) {

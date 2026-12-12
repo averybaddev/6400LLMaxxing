@@ -62,6 +62,19 @@ Quality gate (Qwen3-4B, 100 chunks): PPL 10.879, mean KLD 0.02547 (llama.cpp 0.0
 
 GPU time per token (Qwen3-4B, short context): 21.4–22.0 ms, vs 23.0 for the float path; ideal at 127 GB/s is 19.6 ms.
 
+## 1-bit and 2-bit models (Q1_0, Q2_0), 2026-12-12
+New `matvec_lowbit.comp` on the int8 input path: Q1_0 bits spread to bytes with one multiply (`n * 0x00204081 & 0x01010101`) and a dot4; Q2_0 2-bit fields reordered at load so one shift + mask gives 4 consecutive weights. Weights repacked into a bit stream + an f16 scale stream. Ragged row counts (vocab 151669) are handled.
+Logits vs llama.cpp on the same file (72 positions): top-1 identical everywhere, mean KL 0.0001-0.0005.
+Ministral-14B-Q1_0 is our own requantization of the Q4_K_M file: a valid speed test, but its text is garbage (not trained for 1 bit).
+
+| Model (0 mV, 5 reps) | llama.cpp tg128 / tg512 | ours tg128 / tg512 | speedup | J/token llama.cpp → ours |
+|---|---|---|---|---|
+| Bonsai-8B Q1_0 (1.10 GiB) | 32.72 / 32.44 | **87.51 / 85.56** | 2.67× | 1.23 → 0.41 |
+| Ministral-3-14B Q1_0 (2.2 GiB) | 18.66 / 18.55 | **45.64 / 45.04** | 2.45× | 2.23 → 0.86 |
+| Ternary-Bonsai-8B Q2_0 (g64) | 48.82 / 48.15 | **54.25 / 53.53** | +11% | 0.83 → 0.72 |
+
+The tuned launch shapes matter much more here (untuned: 32 tok/s on Bonsai-8B): with tiny weights, the per-workgroup input load + int8 quantization is a large part of the work, and bigger row blocks spread it.
+
 ## Where the time goes (22.1 ms GPU per token at short context; ideal 19.6 ms)
 - Matvec stages run at 92–124 GB/s. The biggest single loss is FFN gate+up: 114 GB/s, ~0.9 ms per token.
 - Non-matrix stages (RoPE, 2-part attention, argmax, partial-sum folds) cost about 0.5 ms, mostly barrier time.

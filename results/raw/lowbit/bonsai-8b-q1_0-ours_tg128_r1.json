@@ -1,0 +1,38 @@
+{
+ "engine": "ours-vulkan",
+ "tag": "bonsai-8b-q1_0-ours",
+ "model": "Bonsai-8B-Q1_0.gguf",
+ "model_sha256": null,
+ "workload": "tg128",
+ "rep": 1,
+ "extra_args": [],
+ "cooldown_s": 2.0,
+ "start_gpu": {
+  "t": 1797067388.2101276,
+  "power_w": 10.0,
+  "edge_c": 50.0,
+  "junction_c": 52.0,
+  "sclk_mhz": 0,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ },
+ "tok_s": 87.54,
+ "seconds": 1.4623,
+ "tokens": 128,
+ "process_wall_s": 2.6452977657318115,
+ "engine_info": {
+  "build_commit": "24c2d7e",
+  "dirty": true
+ },
+ "telemetry": {
+  "power_w_mean": 36.22222222222222,
+  "sclk_mhz_mean": 2200.277777777778,
+  "sclk_mhz_min": 601,
+  "edge_c_max": 54.0,
+  "junction_c_max": 63.0,
+  "vram_used_mib_peak": 1736,
+  "n_busy_samples": 18
+ },
+ "energy_j_per_tok": 0.4137790978092554
+}

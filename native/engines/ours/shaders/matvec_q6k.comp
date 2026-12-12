@@ -60,7 +60,7 @@ void main() {
     for (uint c = lane; c < CH; c += TPR) {
       uint lb = c >> 2, b = B0 + lb, uu = c & 3, n = uu >> 1, lh = uu & 1, x4 = (lb * 256 + 128 * n + 16 * lh) / 4;
       for (uint r = 0; r < NR; r++) {
-        uint blk = (row0 + r) * NB + b, qi = (blk * 4 + uu) * 3;
+        uint blk = min(row0 + r, pc.u0 - 1u) * NB + b, qi = (blk * 4 + uu) * 3;
         acc[r] += unit(Q.v[qi], Q.v[qi + 1], Q.v[qi + 2], S.v[blk], float(D.v[blk]), n, lh, x4);
       }
     }

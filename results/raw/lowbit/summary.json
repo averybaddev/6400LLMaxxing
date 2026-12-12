@@ -1,0 +1,134 @@
+[
+ {
+  "tag": "bonsai-8b-q1_0-llamacpp",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 32.723195,
+  "min": 32.704352,
+  "max": 32.734381,
+  "power_w": 40.1,
+  "j_per_tok": 1.2254263437021413,
+  "vram_peak_mib": 1194
+ },
+ {
+  "tag": "bonsai-8b-q1_0-llamacpp",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 32.438212,
+  "min": 32.437292,
+  "max": 32.442222,
+  "power_w": 40.98101265822785,
+  "j_per_tok": 1.2633919211945266,
+  "vram_peak_mib": 1476
+ },
+ {
+  "tag": "bonsai-8b-q1_0-ours",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 87.51,
+  "min": 87.5,
+  "max": 87.54,
+  "power_w": 36.22222222222222,
+  "j_per_tok": 0.4137790978092554,
+  "vram_peak_mib": 1736
+ },
+ {
+  "tag": "bonsai-8b-q1_0-ours",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 85.56,
+  "min": 85.51,
+  "max": 85.6,
+  "power_w": 38.22222222222222,
+  "j_per_tok": 0.446521287642783,
+  "vram_peak_mib": 1736
+ },
+ {
+  "tag": "ministral-3-14b--llamacpp",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 18.656861,
+  "min": 18.653177,
+  "max": 18.662098,
+  "power_w": 41.52173913043478,
+  "j_per_tok": 2.225987515715676,
+  "vram_peak_mib": 2332
+ },
+ {
+  "tag": "ministral-3-14b--llamacpp",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 18.549587,
+  "min": 18.546853,
+  "max": 18.551325,
+  "power_w": 41.86594202898551,
+  "j_per_tok": 2.2569743482151656,
+  "vram_peak_mib": 2594
+ },
+ {
+  "tag": "ministral-3-14b--ours",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 45.64,
+  "min": 45.63,
+  "max": 45.65,
+  "power_w": 39.4375,
+  "j_per_tok": 0.8639101861993429,
+  "vram_peak_mib": 2948
+ },
+ {
+  "tag": "ministral-3-14b--ours",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 45.04,
+  "min": 45.04,
+  "max": 45.05,
+  "power_w": 40.085470085470085,
+  "j_per_tok": 0.8899971155743802,
+  "vram_peak_mib": 2949
+ },
+ {
+  "tag": "ternary-bonsai-8-llamacpp",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 48.820768,
+  "min": 48.810937,
+  "max": 48.823801,
+  "power_w": 40.370370370370374,
+  "j_per_tok": 0.8268584080614775,
+  "vram_peak_mib": 2209
+ },
+ {
+  "tag": "ternary-bonsai-8-llamacpp",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 48.153302,
+  "min": 48.146538,
+  "max": 48.158344,
+  "power_w": 41.87735849056604,
+  "j_per_tok": 0.8695763810019306,
+  "vram_peak_mib": 2491
+ },
+ {
+  "tag": "ternary-bonsai-8-ours",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 54.25,
+  "min": 54.25,
+  "max": 54.29,
+  "power_w": 38.785714285714285,
+  "j_per_tok": 0.7145488998841983,
+  "vram_peak_mib": 2834
+ },
+ {
+  "tag": "ternary-bonsai-8-ours",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 53.53,
+  "min": 53.51,
+  "max": 53.54,
+  "power_w": 39.62,
+  "j_per_tok": 0.7400074710496825,
+  "vram_peak_mib": 2834
+ }
+]

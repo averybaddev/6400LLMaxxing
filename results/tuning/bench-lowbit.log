@@ -1,0 +1,102 @@
+bonsai-8b-q1_0-llamacpp tg128 r0: 32.72 tok/s  40.1 W  sclk 2302  53C  wait 0s
+bonsai-8b-q1_0-llamacpp tg128 r1: 32.72 tok/s  40.1 W  sclk 2271  54C  wait 2s
+bonsai-8b-q1_0-llamacpp tg128 r2: 32.70 tok/s  40.1 W  sclk 2287  54C  wait 2s
+bonsai-8b-q1_0-llamacpp tg128 r3: 32.72 tok/s  39.9 W  sclk 2262  54C  wait 4s
+bonsai-8b-q1_0-llamacpp tg128 r4: 32.73 tok/s  40.1 W  sclk 2274  54C  wait 2s
+bonsai-8b-q1_0-llamacpp tg512 r0: 32.44 tok/s  41.0 W  sclk 2303  56C  wait 4s
+bonsai-8b-q1_0-llamacpp tg512 r1: 32.44 tok/s  40.9 W  sclk 2302  56C  wait 8s
+bonsai-8b-q1_0-llamacpp tg512 r2: 32.44 tok/s  41.0 W  sclk 2303  56C  wait 6s
+bonsai-8b-q1_0-llamacpp tg512 r3: 32.44 tok/s  40.9 W  sclk 2303  56C  wait 8s
+bonsai-8b-q1_0-llamacpp tg512 r4: 32.44 tok/s  41.1 W  sclk 2303  56C  wait 8s
+bonsai-8b-q1_0-llamacpp  tg128    n=5 median    32.72 tok/s [32.70-32.73]  40.1 W  1.225 J/tok  VRAM 1194 MiB
+bonsai-8b-q1_0-llamacpp  tg512    n=5 median    32.44 tok/s [32.44-32.44]  41.0 W  1.263 J/tok  VRAM 1476 MiB
+bonsai-8b-q1_0-ours tg128 r0: 87.50 tok/s  36.5 W  sclk 2286  54C  wait 0s
+bonsai-8b-q1_0-ours tg128 r1: 87.54 tok/s  36.2 W  sclk 2200  54C  wait 2s
+bonsai-8b-q1_0-ours tg128 r2: 87.51 tok/s  36.2 W  sclk 2288  53C  wait 2s
+bonsai-8b-q1_0-ours tg128 r3: 87.52 tok/s  35.9 W  sclk 2196  53C  wait 2s
+bonsai-8b-q1_0-ours tg128 r4: 87.50 tok/s  36.1 W  sclk 2199  53C  wait 2s
+bonsai-8b-q1_0-ours tg512 r0: 85.51 tok/s  37.9 W  sclk 2302  53C  wait 2s
+bonsai-8b-q1_0-ours tg512 r1: 85.52 tok/s  38.1 W  sclk 2304  54C  wait 2s
+bonsai-8b-q1_0-ours tg512 r2: 85.56 tok/s  38.3 W  sclk 2304  54C  wait 2s
+bonsai-8b-q1_0-ours tg512 r3: 85.56 tok/s  38.3 W  sclk 2303  54C  wait 2s
+bonsai-8b-q1_0-ours tg512 r4: 85.60 tok/s  38.2 W  sclk 2277  55C  wait 2s
+bonsai-8b-q1_0-llamacpp  tg128    n=5 median    32.72 tok/s [32.70-32.73]  40.1 W  1.225 J/tok  VRAM 1194 MiB
+bonsai-8b-q1_0-llamacpp  tg512    n=5 median    32.44 tok/s [32.44-32.44]  41.0 W  1.263 J/tok  VRAM 1476 MiB
+bonsai-8b-q1_0-ours      tg128    n=5 median    87.51 tok/s [87.50-87.54]  36.2 W  0.414 J/tok  VRAM 1736 MiB
+bonsai-8b-q1_0-ours      tg512    n=5 median    85.56 tok/s [85.51-85.60]  38.2 W  0.447 J/tok  VRAM 1736 MiB
+ternary-bonsai-8-llamacpp tg128 r0: 48.81 tok/s  40.4 W  sclk 2235  55C  wait 0s
+ternary-bonsai-8-llamacpp tg128 r1: 48.82 tok/s  40.4 W  sclk 2237  55C  wait 2s
+ternary-bonsai-8-llamacpp tg128 r2: 48.81 tok/s  40.3 W  sclk 2237  54C  wait 2s
+ternary-bonsai-8-llamacpp tg128 r3: 48.82 tok/s  40.4 W  sclk 2237  54C  wait 2s
+ternary-bonsai-8-llamacpp tg128 r4: 48.82 tok/s  40.2 W  sclk 2238  54C  wait 2s
+ternary-bonsai-8-llamacpp tg512 r0: 48.16 tok/s  41.9 W  sclk 2305  56C  wait 2s
+ternary-bonsai-8-llamacpp tg512 r1: 48.16 tok/s  41.7 W  sclk 2287  56C  wait 2s
+ternary-bonsai-8-llamacpp tg512 r2: 48.15 tok/s  42.1 W  sclk 2303  57C  wait 2s
+ternary-bonsai-8-llamacpp tg512 r3: 48.15 tok/s  41.9 W  sclk 2285  57C  wait 2s
+ternary-bonsai-8-llamacpp tg512 r4: 48.15 tok/s  41.9 W  sclk 2284  57C  wait 2s
+bonsai-8b-q1_0-llamacpp  tg128    n=5 median    32.72 tok/s [32.70-32.73]  40.1 W  1.225 J/tok  VRAM 1194 MiB
+bonsai-8b-q1_0-llamacpp  tg512    n=5 median    32.44 tok/s [32.44-32.44]  41.0 W  1.263 J/tok  VRAM 1476 MiB
+bonsai-8b-q1_0-ours      tg128    n=5 median    87.51 tok/s [87.50-87.54]  36.2 W  0.414 J/tok  VRAM 1736 MiB
+bonsai-8b-q1_0-ours      tg512    n=5 median    85.56 tok/s [85.51-85.60]  38.2 W  0.447 J/tok  VRAM 1736 MiB
+ternary-bonsai-8-llamacpp tg128    n=5 median    48.82 tok/s [48.81-48.82]  40.4 W  0.827 J/tok  VRAM 2209 MiB
+ternary-bonsai-8-llamacpp tg512    n=5 median    48.15 tok/s [48.15-48.16]  41.9 W  0.870 J/tok  VRAM 2491 MiB
+ternary-bonsai-8-ours tg128 r0: 54.29 tok/s  38.0 W  sclk 2256  56C  wait 0s
+ternary-bonsai-8-ours tg128 r1: 54.25 tok/s  38.9 W  sclk 2306  55C  wait 2s
+ternary-bonsai-8-ours tg128 r2: 54.28 tok/s  38.8 W  sclk 2253  54C  wait 2s
+ternary-bonsai-8-ours tg128 r3: 54.25 tok/s  38.0 W  sclk 2267  54C  wait 2s
+ternary-bonsai-8-ours tg128 r4: 54.25 tok/s  39.0 W  sclk 2308  53C  wait 2s
+ternary-bonsai-8-ours tg512 r0: 53.51 tok/s  39.6 W  sclk 2308  54C  wait 2s
+ternary-bonsai-8-ours tg512 r1: 53.53 tok/s  39.6 W  sclk 2295  54C  wait 2s
+ternary-bonsai-8-ours tg512 r2: 53.53 tok/s  39.6 W  sclk 2307  54C  wait 2s
+ternary-bonsai-8-ours tg512 r3: 53.51 tok/s  39.6 W  sclk 2308  55C  wait 2s
+ternary-bonsai-8-ours tg512 r4: 53.54 tok/s  39.6 W  sclk 2303  55C  wait 2s
+bonsai-8b-q1_0-llamacpp  tg128    n=5 median    32.72 tok/s [32.70-32.73]  40.1 W  1.225 J/tok  VRAM 1194 MiB
+bonsai-8b-q1_0-llamacpp  tg512    n=5 median    32.44 tok/s [32.44-32.44]  41.0 W  1.263 J/tok  VRAM 1476 MiB
+bonsai-8b-q1_0-ours      tg128    n=5 median    87.51 tok/s [87.50-87.54]  36.2 W  0.414 J/tok  VRAM 1736 MiB
+bonsai-8b-q1_0-ours      tg512    n=5 median    85.56 tok/s [85.51-85.60]  38.2 W  0.447 J/tok  VRAM 1736 MiB
+ternary-bonsai-8-llamacpp tg128    n=5 median    48.82 tok/s [48.81-48.82]  40.4 W  0.827 J/tok  VRAM 2209 MiB
+ternary-bonsai-8-llamacpp tg512    n=5 median    48.15 tok/s [48.15-48.16]  41.9 W  0.870 J/tok  VRAM 2491 MiB
+ternary-bonsai-8-ours    tg128    n=5 median    54.25 tok/s [54.25-54.29]  38.8 W  0.715 J/tok  VRAM 2834 MiB
+ternary-bonsai-8-ours    tg512    n=5 median    53.53 tok/s [53.51-53.54]  39.6 W  0.740 J/tok  VRAM 2834 MiB
+ministral-3-14b--llamacpp tg128 r0: 18.65 tok/s  41.5 W  sclk 2245  56C  wait 0s
+ministral-3-14b--llamacpp tg128 r1: 18.65 tok/s  41.5 W  sclk 2255  56C  wait 2s
+ministral-3-14b--llamacpp tg128 r2: 18.66 tok/s  41.5 W  sclk 2257  57C  wait 2s
+ministral-3-14b--llamacpp tg128 r3: 18.66 tok/s  41.6 W  sclk 2242  57C  wait 2s
+ministral-3-14b--llamacpp tg128 r4: 18.66 tok/s  41.6 W  sclk 2254  57C  wait 2s
+ministral-3-14b--llamacpp tg512 r0: 18.55 tok/s  41.9 W  sclk 2253  58C  wait 2s
+ministral-3-14b--llamacpp tg512 r1: 18.55 tok/s  41.9 W  sclk 2257  59C  wait 2s
+ministral-3-14b--llamacpp tg512 r2: 18.55 tok/s  41.9 W  sclk 2251  59C  wait 2s
+ministral-3-14b--llamacpp tg512 r3: 18.55 tok/s  41.9 W  sclk 2253  59C  wait 4s
+ministral-3-14b--llamacpp tg512 r4: 18.55 tok/s  41.9 W  sclk 2252  59C  wait 4s
+bonsai-8b-q1_0-llamacpp  tg128    n=5 median    32.72 tok/s [32.70-32.73]  40.1 W  1.225 J/tok  VRAM 1194 MiB
+bonsai-8b-q1_0-llamacpp  tg512    n=5 median    32.44 tok/s [32.44-32.44]  41.0 W  1.263 J/tok  VRAM 1476 MiB
+bonsai-8b-q1_0-ours      tg128    n=5 median    87.51 tok/s [87.50-87.54]  36.2 W  0.414 J/tok  VRAM 1736 MiB
+bonsai-8b-q1_0-ours      tg512    n=5 median    85.56 tok/s [85.51-85.60]  38.2 W  0.447 J/tok  VRAM 1736 MiB
+ministral-3-14b--llamacpp tg128    n=5 median    18.66 tok/s [18.65-18.66]  41.5 W  2.226 J/tok  VRAM 2332 MiB
+ministral-3-14b--llamacpp tg512    n=5 median    18.55 tok/s [18.55-18.55]  41.9 W  2.257 J/tok  VRAM 2594 MiB
+ternary-bonsai-8-llamacpp tg128    n=5 median    48.82 tok/s [48.81-48.82]  40.4 W  0.827 J/tok  VRAM 2209 MiB
+ternary-bonsai-8-llamacpp tg512    n=5 median    48.15 tok/s [48.15-48.16]  41.9 W  0.870 J/tok  VRAM 2491 MiB
+ternary-bonsai-8-ours    tg128    n=5 median    54.25 tok/s [54.25-54.29]  38.8 W  0.715 J/tok  VRAM 2834 MiB
+ternary-bonsai-8-ours    tg512    n=5 median    53.53 tok/s [53.51-53.54]  39.6 W  0.740 J/tok  VRAM 2834 MiB
+ministral-3-14b--ours tg128 r0: 45.63 tok/s  40.0 W  sclk 2308  58C  wait 0s
+ministral-3-14b--ours tg128 r1: 45.65 tok/s  39.4 W  sclk 2307  57C  wait 2s
+ministral-3-14b--ours tg128 r2: 45.64 tok/s  39.6 W  sclk 2306  56C  wait 2s
+ministral-3-14b--ours tg128 r3: 45.64 tok/s  39.2 W  sclk 2253  56C  wait 2s
+ministral-3-14b--ours tg128 r4: 45.64 tok/s  39.2 W  sclk 2253  55C  wait 2s
+ministral-3-14b--ours tg512 r0: 45.04 tok/s  39.9 W  sclk 2308  57C  wait 2s
+ministral-3-14b--ours tg512 r1: 45.04 tok/s  40.0 W  sclk 2307  57C  wait 2s
+ministral-3-14b--ours tg512 r2: 45.04 tok/s  40.1 W  sclk 2307  57C  wait 2s
+ministral-3-14b--ours tg512 r3: 45.05 tok/s  40.7 W  sclk 2293  58C  wait 2s
+ministral-3-14b--ours tg512 r4: 45.04 tok/s  40.6 W  sclk 2307  57C  wait 2s
+bonsai-8b-q1_0-llamacpp  tg128    n=5 median    32.72 tok/s [32.70-32.73]  40.1 W  1.225 J/tok  VRAM 1194 MiB
+bonsai-8b-q1_0-llamacpp  tg512    n=5 median    32.44 tok/s [32.44-32.44]  41.0 W  1.263 J/tok  VRAM 1476 MiB
+bonsai-8b-q1_0-ours      tg128    n=5 median    87.51 tok/s [87.50-87.54]  36.2 W  0.414 J/tok  VRAM 1736 MiB
+bonsai-8b-q1_0-ours      tg512    n=5 median    85.56 tok/s [85.51-85.60]  38.2 W  0.447 J/tok  VRAM 1736 MiB
+ministral-3-14b--llamacpp tg128    n=5 median    18.66 tok/s [18.65-18.66]  41.5 W  2.226 J/tok  VRAM 2332 MiB
+ministral-3-14b--llamacpp tg512    n=5 median    18.55 tok/s [18.55-18.55]  41.9 W  2.257 J/tok  VRAM 2594 MiB
+ministral-3-14b--ours    tg128    n=5 median    45.64 tok/s [45.63-45.65]  39.4 W  0.864 J/tok  VRAM 2948 MiB
+ministral-3-14b--ours    tg512    n=5 median    45.04 tok/s [45.04-45.05]  40.1 W  0.890 J/tok  VRAM 2949 MiB
+ternary-bonsai-8-llamacpp tg128    n=5 median    48.82 tok/s [48.81-48.82]  40.4 W  0.827 J/tok  VRAM 2209 MiB
+ternary-bonsai-8-llamacpp tg512    n=5 median    48.15 tok/s [48.15-48.16]  41.9 W  0.870 J/tok  VRAM 2491 MiB
+ternary-bonsai-8-ours    tg128    n=5 median    54.25 tok/s [54.25-54.29]  38.8 W  0.715 J/tok  VRAM 2834 MiB
+ternary-bonsai-8-ours    tg512    n=5 median    53.53 tok/s [53.51-53.54]  39.6 W  0.740 J/tok  VRAM 2834 MiB

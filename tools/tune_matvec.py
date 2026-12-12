@@ -16,7 +16,8 @@ best = {}
 for tpr, nr, wg, rb, ks in itertools.product([4, 8, 16, 32, 64], [1, 2, 4], [128, 256, 512], [1, 2], [1, 2]):
     per = wg // tpr * nr * rb
     # K split only for the add-into-residual kinds (mode 1), and only where K/ks is whole 256-blocks
-    keys = [k for k, rows in kinds.items() if all(r % per == 0 for r in rows)
+    # ragged row counts are fine (the engine rounds the launch up), but skip shapes that would waste over 1/8 of a group
+    keys = [k for k, rows in kinds.items() if all(r % per == 0 or r >= 8 * per for r in rows)
             and (ks == 1 or (k.endswith("_1") and int(k[3:k.index("_")]) % (256 * ks) == 0))]
     if not keys: continue
     env = dict(env0, OURS_CFG=";".join(f"{k}={tpr},{nr},{wg},{ks},{rb}" for k in keys))
