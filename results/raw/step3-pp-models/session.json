@@ -5,16 +5,16 @@
  "power_cap_w": 43.0,
  "vram_total_mib": 4080,
  "vram_free_mib": 4020,
- "ram_available_mib": 21213,
+ "ram_available_mib": 21201,
  "mesa": "Mesa 26.2.4-1ubuntu1",
  "gpu": {
-  "t": 1797076317.2127213,
+  "t": 1797077775.1084995,
   "power_w": 13.0,
-  "edge_c": 56.0,
-  "junction_c": 58.0,
-  "sclk_mhz": 0,
+  "edge_c": 53.0,
+  "junction_c": 54.0,
+  "sclk_mhz": 15,
   "mclk_mhz": 1000,
-  "busy_pct": 0,
+  "busy_pct": 1,
   "vram_used_mib": 59
  }
 }

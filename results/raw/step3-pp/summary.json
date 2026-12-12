@@ -33,6 +33,39 @@
   "vram_peak_mib": 3704
  },
  {
+  "tag": "ours-v3b",
+  "workload": "pp2048",
+  "n": 5,
+  "median_tok_s": 565.34,
+  "min": 565.2,
+  "max": 565.96,
+  "power_w": 41.81944444444444,
+  "j_per_tok": 0.07397220158567312,
+  "vram_peak_mib": 3119
+ },
+ {
+  "tag": "ours-v3b",
+  "workload": "pp512",
+  "n": 5,
+  "median_tok_s": 635.44,
+  "min": 635.26,
+  "max": 635.45,
+  "power_w": 39.88235294117647,
+  "j_per_tok": 0.06276336544941531,
+  "vram_peak_mib": 3118
+ },
+ {
+  "tag": "ours-v3b",
+  "workload": "pp8192",
+  "n": 5,
+  "median_tok_s": 379.64,
+  "min": 379.43,
+  "max": 379.7,
+  "power_w": 42.24766355140187,
+  "j_per_tok": 0.11131426033714183,
+  "vram_peak_mib": 3704
+ },
+ {
   "tag": "q4_k_m-fa1-0mv",
   "workload": "pp2048",
   "n": 5,

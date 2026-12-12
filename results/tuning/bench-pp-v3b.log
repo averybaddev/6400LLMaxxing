@@ -1,0 +1,270 @@
+ours-v3b pp512 r0: 635.45 tok/s  39.8 W  sclk 2299  53C  wait 0s
+ours-v3b pp512 r1: 635.26 tok/s  40.1 W  sclk 2300  53C  wait 2s
+ours-v3b pp512 r2: 635.45 tok/s  39.9 W  sclk 2300  53C  wait 2s
+ours-v3b pp512 r3: 635.27 tok/s  39.9 W  sclk 2300  52C  wait 2s
+ours-v3b pp512 r4: 635.44 tok/s  39.9 W  sclk 2299  53C  wait 2s
+ours-v3b pp2048 r0: 565.96 tok/s  41.8 W  sclk 2296  54C  wait 2s
+ours-v3b pp2048 r1: 565.57 tok/s  41.8 W  sclk 2295  55C  wait 4s
+ours-v3b pp2048 r2: 565.20 tok/s  41.8 W  sclk 2295  55C  wait 4s
+ours-v3b pp2048 r3: 565.34 tok/s  41.8 W  sclk 2294  56C  wait 6s
+ours-v3b pp2048 r4: 565.27 tok/s  41.8 W  sclk 2294  56C  wait 6s
+ours-v3b pp8192 r0: 379.64 tok/s  42.3 W  sclk 2273  58C  wait 8s
+ours-v3b pp8192 r1: 379.67 tok/s  42.3 W  sclk 2275  58C  wait 18s
+ours-v3b pp8192 r2: 379.58 tok/s  42.2 W  sclk 2272  58C  wait 16s
+ours-v3b pp8192 r3: 379.43 tok/s  42.2 W  sclk 2273  58C  wait 16s
+ours-v3b pp8192 r4: 379.70 tok/s  42.2 W  sclk 2274  58C  wait 16s
+ours-v3                  pp2048   n=5 median   524.79 tok/s [524.75-524.89]  40.7 W  0.078 J/tok  VRAM 3119 MiB
+ours-v3                  pp512    n=5 median   582.64 tok/s [582.19-583.10]  39.3 W  0.067 J/tok  VRAM 3118 MiB
+ours-v3                  pp8192   n=5 median   362.43 tok/s [362.32-362.67]  41.9 W  0.116 J/tok  VRAM 3704 MiB
+ours-v3b                 pp2048   n=5 median   565.34 tok/s [565.20-565.96]  41.8 W  0.074 J/tok  VRAM 3119 MiB
+ours-v3b                 pp512    n=5 median   635.44 tok/s [635.26-635.45]  39.9 W  0.063 J/tok  VRAM 3118 MiB
+ours-v3b                 pp8192   n=5 median   379.64 tok/s [379.43-379.70]  42.2 W  0.111 J/tok  VRAM 3704 MiB
+q4_k_m-fa1-0mv           pp2048   n=5 median   478.20 tok/s [478.06-478.46]  41.5 W  0.087 J/tok  VRAM 3056 MiB
+q4_k_m-fa1-0mv           pp512    n=5 median   549.91 tok/s [549.80-550.13]  40.4 W  0.074 J/tok  VRAM 2832 MiB
+q4_k_m-fa1-0mv           pp8192   n=5 median   315.33 tok/s [315.27-315.39]  40.7 W  0.129 J/tok  VRAM 3950 MiB
+qwen3guard-gen-4-ours-v3b pp512 r0: 634.31 tok/s  39.9 W  sclk 2295  57C  wait 0s
+qwen3guard-gen-4-ours-v3b pp512 r1: 634.78 tok/s  39.9 W  sclk 2297  57C  wait 2s
+qwen3guard-gen-4-ours-v3b pp512 r2: 635.05 tok/s  39.9 W  sclk 2298  55C  wait 2s
+qwen3guard-gen-4-ours-v3b pp512 r3: 634.87 tok/s  39.8 W  sclk 2297  55C  wait 2s
+qwen3guard-gen-4-ours-v3b pp512 r4: 635.32 tok/s  39.9 W  sclk 2299  54C  wait 2s
+qwen3guard-gen-4-ours-v3b pp2048 r0: 565.49 tok/s  41.5 W  sclk 2286  56C  wait 2s
+qwen3guard-gen-4-ours-v3b pp2048 r1: 565.32 tok/s  41.6 W  sclk 2288  56C  wait 2s
+qwen3guard-gen-4-ours-v3b pp2048 r2: 565.06 tok/s  41.6 W  sclk 2284  56C  wait 2s
+qwen3guard-gen-4-ours-v3b pp2048 r3: 565.16 tok/s  41.6 W  sclk 2286  57C  wait 2s
+qwen3guard-gen-4-ours-v3b pp2048 r4: 565.13 tok/s  41.6 W  sclk 2292  56C  wait 2s
+bonsai-8b-q1_0-llamacpp  pp2048   n=5 median   267.88 tok/s [267.72-268.18]  42.4 W  0.158 J/tok  VRAM 1702 MiB
+bonsai-8b-q1_0-llamacpp  pp512    n=5 median   288.97 tok/s [288.74-289.22]  41.9 W  0.145 J/tok  VRAM 1478 MiB
+bonsai-8b-q1_0-ours      pp2048   n=5 median   350.77 tok/s [350.73-350.78]  41.3 W  0.118 J/tok  VRAM 1857 MiB
+bonsai-8b-q1_0-ours      pp512    n=5 median   376.04 tok/s [375.99-376.08]  39.5 W  0.105 J/tok  VRAM 1856 MiB
+llama-3.2-3b-ins-llamacpp pp2048   n=5 median   653.62 tok/s [653.42-654.16]  41.9 W  0.064 J/tok  VRAM 2491 MiB
+llama-3.2-3b-ins-llamacpp pp512    n=5 median   729.52 tok/s [728.60-729.89]  40.9 W  0.056 J/tok  VRAM 2316 MiB
+llama-3.2-3b-ins-ours    pp2048   n=5 median   651.48 tok/s [651.28-651.68]  38.6 W  0.059 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours    pp512    n=5 median   705.96 tok/s [704.69-706.15]  36.3 W  0.051 J/tok  VRAM 2517 MiB
+ministral-3-14b--llamacpp pp2048   n=5 median   158.01 tok/s [157.97-158.16]  42.6 W  0.270 J/tok  VRAM 2844 MiB
+ministral-3-14b--llamacpp pp512    n=5 median   165.87 tok/s [165.71-165.91]  42.3 W  0.255 J/tok  VRAM 2596 MiB
+ministral-3-14b--ours    pp2048   n=5 median   208.92 tok/s [208.89-208.94]  40.2 W  0.192 J/tok  VRAM 3085 MiB
+ministral-3-14b--ours    pp512    n=5 median   218.40 tok/s [218.34-218.44]  39.5 W  0.181 J/tok  VRAM 3085 MiB
+qwen3guard-gen-4-llamacpp pp2048   n=5 median   478.21 tok/s [478.10-478.48]  41.9 W  0.088 J/tok  VRAM 3056 MiB
+qwen3guard-gen-4-llamacpp pp512    n=5 median   549.79 tok/s [549.52-550.22]  41.7 W  0.076 J/tok  VRAM 2832 MiB
+qwen3guard-gen-4-ours    pp2048   n=5 median   524.84 tok/s [524.77-525.01]  40.5 W  0.077 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours    pp512    n=5 median   582.98 tok/s [582.51-583.15]  38.6 W  0.066 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours-v3b pp2048   n=5 median   565.16 tok/s [565.06-565.49]  41.6 W  0.074 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours-v3b pp512    n=5 median   634.87 tok/s [634.31-635.32]  39.9 W  0.063 J/tok  VRAM 3327 MiB
+shieldstral-1.0--llamacpp pp2048   n=5 median   596.52 tok/s [596.19-596.79]  41.9 W  0.070 J/tok  VRAM 2602 MiB
+shieldstral-1.0--llamacpp pp512    n=5 median   673.53 tok/s [672.26-674.09]  41.4 W  0.062 J/tok  VRAM 2439 MiB
+shieldstral-1.0--ours    pp2048   n=5 median   594.52 tok/s [594.29-594.71]  38.6 W  0.065 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours    pp512    n=5 median   646.18 tok/s [645.63-646.58]  36.1 W  0.056 J/tok  VRAM 2616 MiB
+ternary-bonsai-8-llamacpp pp2048   n=5 median   290.78 tok/s [290.74-290.86]  39.8 W  0.137 J/tok  VRAM 2724 MiB
+ternary-bonsai-8-llamacpp pp512    n=5 median   317.25 tok/s [317.14-317.42]  39.6 W  0.125 J/tok  VRAM 2500 MiB
+ternary-bonsai-8-ours    pp2048   n=5 median   317.71 tok/s [317.63-317.84]  39.0 W  0.123 J/tok  VRAM 2954 MiB
+ternary-bonsai-8-ours    pp512    n=5 median   338.17 tok/s [338.04-338.37]  37.9 W  0.112 J/tok  VRAM 2954 MiB
+shieldstral-1.0--ours-v3b pp512 r0: 772.41 tok/s  39.8 W  sclk 2295  55C  wait 0s
+shieldstral-1.0--ours-v3b pp512 r1: 773.47 tok/s  39.8 W  sclk 2296  54C  wait 2s
+shieldstral-1.0--ours-v3b pp512 r2: 773.63 tok/s  39.7 W  sclk 2297  54C  wait 2s
+shieldstral-1.0--ours-v3b pp512 r3: 774.07 tok/s  39.5 W  sclk 2246  54C  wait 2s
+shieldstral-1.0--ours-v3b pp512 r4: 773.81 tok/s  39.6 W  sclk 2239  54C  wait 2s
+shieldstral-1.0--ours-v3b pp2048 r0: 698.48 tok/s  41.5 W  sclk 2278  55C  wait 2s
+shieldstral-1.0--ours-v3b pp2048 r1: 697.73 tok/s  41.8 W  sclk 2290  56C  wait 2s
+shieldstral-1.0--ours-v3b pp2048 r2: 698.20 tok/s  41.7 W  sclk 2291  56C  wait 2s
+shieldstral-1.0--ours-v3b pp2048 r3: 698.17 tok/s  41.7 W  sclk 2291  56C  wait 2s
+shieldstral-1.0--ours-v3b pp2048 r4: 697.93 tok/s  41.8 W  sclk 2290  56C  wait 2s
+bonsai-8b-q1_0-llamacpp  pp2048   n=5 median   267.88 tok/s [267.72-268.18]  42.4 W  0.158 J/tok  VRAM 1702 MiB
+bonsai-8b-q1_0-llamacpp  pp512    n=5 median   288.97 tok/s [288.74-289.22]  41.9 W  0.145 J/tok  VRAM 1478 MiB
+bonsai-8b-q1_0-ours      pp2048   n=5 median   350.77 tok/s [350.73-350.78]  41.3 W  0.118 J/tok  VRAM 1857 MiB
+bonsai-8b-q1_0-ours      pp512    n=5 median   376.04 tok/s [375.99-376.08]  39.5 W  0.105 J/tok  VRAM 1856 MiB
+llama-3.2-3b-ins-llamacpp pp2048   n=5 median   653.62 tok/s [653.42-654.16]  41.9 W  0.064 J/tok  VRAM 2491 MiB
+llama-3.2-3b-ins-llamacpp pp512    n=5 median   729.52 tok/s [728.60-729.89]  40.9 W  0.056 J/tok  VRAM 2316 MiB
+llama-3.2-3b-ins-ours    pp2048   n=5 median   651.48 tok/s [651.28-651.68]  38.6 W  0.059 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours    pp512    n=5 median   705.96 tok/s [704.69-706.15]  36.3 W  0.051 J/tok  VRAM 2517 MiB
+ministral-3-14b--llamacpp pp2048   n=5 median   158.01 tok/s [157.97-158.16]  42.6 W  0.270 J/tok  VRAM 2844 MiB
+ministral-3-14b--llamacpp pp512    n=5 median   165.87 tok/s [165.71-165.91]  42.3 W  0.255 J/tok  VRAM 2596 MiB
+ministral-3-14b--ours    pp2048   n=5 median   208.92 tok/s [208.89-208.94]  40.2 W  0.192 J/tok  VRAM 3085 MiB
+ministral-3-14b--ours    pp512    n=5 median   218.40 tok/s [218.34-218.44]  39.5 W  0.181 J/tok  VRAM 3085 MiB
+qwen3guard-gen-4-llamacpp pp2048   n=5 median   478.21 tok/s [478.10-478.48]  41.9 W  0.088 J/tok  VRAM 3056 MiB
+qwen3guard-gen-4-llamacpp pp512    n=5 median   549.79 tok/s [549.52-550.22]  41.7 W  0.076 J/tok  VRAM 2832 MiB
+qwen3guard-gen-4-ours    pp2048   n=5 median   524.84 tok/s [524.77-525.01]  40.5 W  0.077 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours    pp512    n=5 median   582.98 tok/s [582.51-583.15]  38.6 W  0.066 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours-v3b pp2048   n=5 median   565.16 tok/s [565.06-565.49]  41.6 W  0.074 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours-v3b pp512    n=5 median   634.87 tok/s [634.31-635.32]  39.9 W  0.063 J/tok  VRAM 3327 MiB
+shieldstral-1.0--llamacpp pp2048   n=5 median   596.52 tok/s [596.19-596.79]  41.9 W  0.070 J/tok  VRAM 2602 MiB
+shieldstral-1.0--llamacpp pp512    n=5 median   673.53 tok/s [672.26-674.09]  41.4 W  0.062 J/tok  VRAM 2439 MiB
+shieldstral-1.0--ours    pp2048   n=5 median   594.52 tok/s [594.29-594.71]  38.6 W  0.065 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours    pp512    n=5 median   646.18 tok/s [645.63-646.58]  36.1 W  0.056 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours-v3b pp2048   n=5 median   698.17 tok/s [697.73-698.48]  41.7 W  0.060 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours-v3b pp512    n=5 median   773.63 tok/s [772.41-774.07]  39.7 W  0.051 J/tok  VRAM 2616 MiB
+ternary-bonsai-8-llamacpp pp2048   n=5 median   290.78 tok/s [290.74-290.86]  39.8 W  0.137 J/tok  VRAM 2724 MiB
+ternary-bonsai-8-llamacpp pp512    n=5 median   317.25 tok/s [317.14-317.42]  39.6 W  0.125 J/tok  VRAM 2500 MiB
+ternary-bonsai-8-ours    pp2048   n=5 median   317.71 tok/s [317.63-317.84]  39.0 W  0.123 J/tok  VRAM 2954 MiB
+ternary-bonsai-8-ours    pp512    n=5 median   338.17 tok/s [338.04-338.37]  37.9 W  0.112 J/tok  VRAM 2954 MiB
+llama-3.2-3b-ins-ours-v3b pp512 r0: 809.31 tok/s  38.1 W  sclk 2273  56C  wait 0s
+llama-3.2-3b-ins-ours-v3b pp512 r1: 809.25 tok/s  38.1 W  sclk 2285  55C  wait 2s
+llama-3.2-3b-ins-ours-v3b pp512 r2: 809.36 tok/s  38.8 W  sclk 2296  54C  wait 2s
+llama-3.2-3b-ins-ours-v3b pp512 r3: 809.43 tok/s  38.1 W  sclk 2269  53C  wait 2s
+llama-3.2-3b-ins-ours-v3b pp512 r4: 809.30 tok/s  38.8 W  sclk 2294  53C  wait 2s
+llama-3.2-3b-ins-ours-v3b pp2048 r0: 738.65 tok/s  41.1 W  sclk 2300  55C  wait 2s
+llama-3.2-3b-ins-ours-v3b pp2048 r1: 738.20 tok/s  41.1 W  sclk 2300  55C  wait 2s
+llama-3.2-3b-ins-ours-v3b pp2048 r2: 738.60 tok/s  41.1 W  sclk 2300  55C  wait 2s
+llama-3.2-3b-ins-ours-v3b pp2048 r3: 738.46 tok/s  41.2 W  sclk 2300  56C  wait 2s
+llama-3.2-3b-ins-ours-v3b pp2048 r4: 737.93 tok/s  41.2 W  sclk 2299  56C  wait 2s
+bonsai-8b-q1_0-llamacpp  pp2048   n=5 median   267.88 tok/s [267.72-268.18]  42.4 W  0.158 J/tok  VRAM 1702 MiB
+bonsai-8b-q1_0-llamacpp  pp512    n=5 median   288.97 tok/s [288.74-289.22]  41.9 W  0.145 J/tok  VRAM 1478 MiB
+bonsai-8b-q1_0-ours      pp2048   n=5 median   350.77 tok/s [350.73-350.78]  41.3 W  0.118 J/tok  VRAM 1857 MiB
+bonsai-8b-q1_0-ours      pp512    n=5 median   376.04 tok/s [375.99-376.08]  39.5 W  0.105 J/tok  VRAM 1856 MiB
+llama-3.2-3b-ins-llamacpp pp2048   n=5 median   653.62 tok/s [653.42-654.16]  41.9 W  0.064 J/tok  VRAM 2491 MiB
+llama-3.2-3b-ins-llamacpp pp512    n=5 median   729.52 tok/s [728.60-729.89]  40.9 W  0.056 J/tok  VRAM 2316 MiB
+llama-3.2-3b-ins-ours    pp2048   n=5 median   651.48 tok/s [651.28-651.68]  38.6 W  0.059 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours    pp512    n=5 median   705.96 tok/s [704.69-706.15]  36.3 W  0.051 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours-v3b pp2048   n=5 median   738.46 tok/s [737.93-738.65]  41.1 W  0.056 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours-v3b pp512    n=5 median   809.31 tok/s [809.25-809.43]  38.1 W  0.047 J/tok  VRAM 2517 MiB
+ministral-3-14b--llamacpp pp2048   n=5 median   158.01 tok/s [157.97-158.16]  42.6 W  0.270 J/tok  VRAM 2844 MiB
+ministral-3-14b--llamacpp pp512    n=5 median   165.87 tok/s [165.71-165.91]  42.3 W  0.255 J/tok  VRAM 2596 MiB
+ministral-3-14b--ours    pp2048   n=5 median   208.92 tok/s [208.89-208.94]  40.2 W  0.192 J/tok  VRAM 3085 MiB
+ministral-3-14b--ours    pp512    n=5 median   218.40 tok/s [218.34-218.44]  39.5 W  0.181 J/tok  VRAM 3085 MiB
+qwen3guard-gen-4-llamacpp pp2048   n=5 median   478.21 tok/s [478.10-478.48]  41.9 W  0.088 J/tok  VRAM 3056 MiB
+qwen3guard-gen-4-llamacpp pp512    n=5 median   549.79 tok/s [549.52-550.22]  41.7 W  0.076 J/tok  VRAM 2832 MiB
+qwen3guard-gen-4-ours    pp2048   n=5 median   524.84 tok/s [524.77-525.01]  40.5 W  0.077 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours    pp512    n=5 median   582.98 tok/s [582.51-583.15]  38.6 W  0.066 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours-v3b pp2048   n=5 median   565.16 tok/s [565.06-565.49]  41.6 W  0.074 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours-v3b pp512    n=5 median   634.87 tok/s [634.31-635.32]  39.9 W  0.063 J/tok  VRAM 3327 MiB
+shieldstral-1.0--llamacpp pp2048   n=5 median   596.52 tok/s [596.19-596.79]  41.9 W  0.070 J/tok  VRAM 2602 MiB
+shieldstral-1.0--llamacpp pp512    n=5 median   673.53 tok/s [672.26-674.09]  41.4 W  0.062 J/tok  VRAM 2439 MiB
+shieldstral-1.0--ours    pp2048   n=5 median   594.52 tok/s [594.29-594.71]  38.6 W  0.065 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours    pp512    n=5 median   646.18 tok/s [645.63-646.58]  36.1 W  0.056 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours-v3b pp2048   n=5 median   698.17 tok/s [697.73-698.48]  41.7 W  0.060 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours-v3b pp512    n=5 median   773.63 tok/s [772.41-774.07]  39.7 W  0.051 J/tok  VRAM 2616 MiB
+ternary-bonsai-8-llamacpp pp2048   n=5 median   290.78 tok/s [290.74-290.86]  39.8 W  0.137 J/tok  VRAM 2724 MiB
+ternary-bonsai-8-llamacpp pp512    n=5 median   317.25 tok/s [317.14-317.42]  39.6 W  0.125 J/tok  VRAM 2500 MiB
+ternary-bonsai-8-ours    pp2048   n=5 median   317.71 tok/s [317.63-317.84]  39.0 W  0.123 J/tok  VRAM 2954 MiB
+ternary-bonsai-8-ours    pp512    n=5 median   338.17 tok/s [338.04-338.37]  37.9 W  0.112 J/tok  VRAM 2954 MiB
+bonsai-8b-q1_0-ours-v3b pp512 r0: 411.43 tok/s  40.9 W  sclk 2278  56C  wait 0s
+bonsai-8b-q1_0-ours-v3b pp512 r1: 411.35 tok/s  41.0 W  sclk 2278  55C  wait 2s
+bonsai-8b-q1_0-ours-v3b pp512 r2: 411.43 tok/s  41.0 W  sclk 2280  55C  wait 2s
+bonsai-8b-q1_0-ours-v3b pp512 r3: 411.54 tok/s  41.1 W  sclk 2279  55C  wait 2s
+bonsai-8b-q1_0-ours-v3b pp512 r4: 411.70 tok/s  41.1 W  sclk 2279  55C  wait 2s
+bonsai-8b-q1_0-ours-v3b pp2048 r0: 380.65 tok/s  42.1 W  sclk 2275  56C  wait 2s
+bonsai-8b-q1_0-ours-v3b pp2048 r1: 380.51 tok/s  42.1 W  sclk 2275  57C  wait 2s
+bonsai-8b-q1_0-ours-v3b pp2048 r2: 380.24 tok/s  42.1 W  sclk 2274  57C  wait 2s
+bonsai-8b-q1_0-ours-v3b pp2048 r3: 380.21 tok/s  42.1 W  sclk 2273  57C  wait 2s
+bonsai-8b-q1_0-ours-v3b pp2048 r4: 380.03 tok/s  42.1 W  sclk 2272  58C  wait 2s
+bonsai-8b-q1_0-llamacpp  pp2048   n=5 median   267.88 tok/s [267.72-268.18]  42.4 W  0.158 J/tok  VRAM 1702 MiB
+bonsai-8b-q1_0-llamacpp  pp512    n=5 median   288.97 tok/s [288.74-289.22]  41.9 W  0.145 J/tok  VRAM 1478 MiB
+bonsai-8b-q1_0-ours      pp2048   n=5 median   350.77 tok/s [350.73-350.78]  41.3 W  0.118 J/tok  VRAM 1857 MiB
+bonsai-8b-q1_0-ours      pp512    n=5 median   376.04 tok/s [375.99-376.08]  39.5 W  0.105 J/tok  VRAM 1856 MiB
+bonsai-8b-q1_0-ours-v3b  pp2048   n=5 median   380.24 tok/s [380.03-380.65]  42.1 W  0.111 J/tok  VRAM 1857 MiB
+bonsai-8b-q1_0-ours-v3b  pp512    n=5 median   411.43 tok/s [411.35-411.70]  41.0 W  0.100 J/tok  VRAM 1856 MiB
+llama-3.2-3b-ins-llamacpp pp2048   n=5 median   653.62 tok/s [653.42-654.16]  41.9 W  0.064 J/tok  VRAM 2491 MiB
+llama-3.2-3b-ins-llamacpp pp512    n=5 median   729.52 tok/s [728.60-729.89]  40.9 W  0.056 J/tok  VRAM 2316 MiB
+llama-3.2-3b-ins-ours    pp2048   n=5 median   651.48 tok/s [651.28-651.68]  38.6 W  0.059 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours    pp512    n=5 median   705.96 tok/s [704.69-706.15]  36.3 W  0.051 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours-v3b pp2048   n=5 median   738.46 tok/s [737.93-738.65]  41.1 W  0.056 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours-v3b pp512    n=5 median   809.31 tok/s [809.25-809.43]  38.1 W  0.047 J/tok  VRAM 2517 MiB
+ministral-3-14b--llamacpp pp2048   n=5 median   158.01 tok/s [157.97-158.16]  42.6 W  0.270 J/tok  VRAM 2844 MiB
+ministral-3-14b--llamacpp pp512    n=5 median   165.87 tok/s [165.71-165.91]  42.3 W  0.255 J/tok  VRAM 2596 MiB
+ministral-3-14b--ours    pp2048   n=5 median   208.92 tok/s [208.89-208.94]  40.2 W  0.192 J/tok  VRAM 3085 MiB
+ministral-3-14b--ours    pp512    n=5 median   218.40 tok/s [218.34-218.44]  39.5 W  0.181 J/tok  VRAM 3085 MiB
+qwen3guard-gen-4-llamacpp pp2048   n=5 median   478.21 tok/s [478.10-478.48]  41.9 W  0.088 J/tok  VRAM 3056 MiB
+qwen3guard-gen-4-llamacpp pp512    n=5 median   549.79 tok/s [549.52-550.22]  41.7 W  0.076 J/tok  VRAM 2832 MiB
+qwen3guard-gen-4-ours    pp2048   n=5 median   524.84 tok/s [524.77-525.01]  40.5 W  0.077 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours    pp512    n=5 median   582.98 tok/s [582.51-583.15]  38.6 W  0.066 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours-v3b pp2048   n=5 median   565.16 tok/s [565.06-565.49]  41.6 W  0.074 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours-v3b pp512    n=5 median   634.87 tok/s [634.31-635.32]  39.9 W  0.063 J/tok  VRAM 3327 MiB
+shieldstral-1.0--llamacpp pp2048   n=5 median   596.52 tok/s [596.19-596.79]  41.9 W  0.070 J/tok  VRAM 2602 MiB
+shieldstral-1.0--llamacpp pp512    n=5 median   673.53 tok/s [672.26-674.09]  41.4 W  0.062 J/tok  VRAM 2439 MiB
+shieldstral-1.0--ours    pp2048   n=5 median   594.52 tok/s [594.29-594.71]  38.6 W  0.065 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours    pp512    n=5 median   646.18 tok/s [645.63-646.58]  36.1 W  0.056 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours-v3b pp2048   n=5 median   698.17 tok/s [697.73-698.48]  41.7 W  0.060 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours-v3b pp512    n=5 median   773.63 tok/s [772.41-774.07]  39.7 W  0.051 J/tok  VRAM 2616 MiB
+ternary-bonsai-8-llamacpp pp2048   n=5 median   290.78 tok/s [290.74-290.86]  39.8 W  0.137 J/tok  VRAM 2724 MiB
+ternary-bonsai-8-llamacpp pp512    n=5 median   317.25 tok/s [317.14-317.42]  39.6 W  0.125 J/tok  VRAM 2500 MiB
+ternary-bonsai-8-ours    pp2048   n=5 median   317.71 tok/s [317.63-317.84]  39.0 W  0.123 J/tok  VRAM 2954 MiB
+ternary-bonsai-8-ours    pp512    n=5 median   338.17 tok/s [338.04-338.37]  37.9 W  0.112 J/tok  VRAM 2954 MiB
+ternary-bonsai-8-ours-v3b pp512 r0: 408.07 tok/s  40.8 W  sclk 2285  56C  wait 0s
+ternary-bonsai-8-ours-v3b pp512 r1: 408.41 tok/s  41.0 W  sclk 2293  55C  wait 2s
+ternary-bonsai-8-ours-v3b pp512 r2: 408.88 tok/s  40.7 W  sclk 2285  54C  wait 2s
+ternary-bonsai-8-ours-v3b pp512 r3: 409.13 tok/s  40.5 W  sclk 2288  53C  wait 2s
+ternary-bonsai-8-ours-v3b pp512 r4: 409.16 tok/s  40.6 W  sclk 2285  53C  wait 2s
+ternary-bonsai-8-ours-v3b pp2048 r0: 378.19 tok/s  42.0 W  sclk 2282  55C  wait 2s
+ternary-bonsai-8-ours-v3b pp2048 r1: 377.98 tok/s  42.2 W  sclk 2285  56C  wait 2s
+ternary-bonsai-8-ours-v3b pp2048 r2: 377.65 tok/s  42.1 W  sclk 2282  56C  wait 2s
+ternary-bonsai-8-ours-v3b pp2048 r3: 378.00 tok/s  42.0 W  sclk 2278  56C  wait 2s
+ternary-bonsai-8-ours-v3b pp2048 r4: 377.99 tok/s  42.3 W  sclk 2287  56C  wait 2s
+bonsai-8b-q1_0-llamacpp  pp2048   n=5 median   267.88 tok/s [267.72-268.18]  42.4 W  0.158 J/tok  VRAM 1702 MiB
+bonsai-8b-q1_0-llamacpp  pp512    n=5 median   288.97 tok/s [288.74-289.22]  41.9 W  0.145 J/tok  VRAM 1478 MiB
+bonsai-8b-q1_0-ours      pp2048   n=5 median   350.77 tok/s [350.73-350.78]  41.3 W  0.118 J/tok  VRAM 1857 MiB
+bonsai-8b-q1_0-ours      pp512    n=5 median   376.04 tok/s [375.99-376.08]  39.5 W  0.105 J/tok  VRAM 1856 MiB
+bonsai-8b-q1_0-ours-v3b  pp2048   n=5 median   380.24 tok/s [380.03-380.65]  42.1 W  0.111 J/tok  VRAM 1857 MiB
+bonsai-8b-q1_0-ours-v3b  pp512    n=5 median   411.43 tok/s [411.35-411.70]  41.0 W  0.100 J/tok  VRAM 1856 MiB
+llama-3.2-3b-ins-llamacpp pp2048   n=5 median   653.62 tok/s [653.42-654.16]  41.9 W  0.064 J/tok  VRAM 2491 MiB
+llama-3.2-3b-ins-llamacpp pp512    n=5 median   729.52 tok/s [728.60-729.89]  40.9 W  0.056 J/tok  VRAM 2316 MiB
+llama-3.2-3b-ins-ours    pp2048   n=5 median   651.48 tok/s [651.28-651.68]  38.6 W  0.059 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours    pp512    n=5 median   705.96 tok/s [704.69-706.15]  36.3 W  0.051 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours-v3b pp2048   n=5 median   738.46 tok/s [737.93-738.65]  41.1 W  0.056 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours-v3b pp512    n=5 median   809.31 tok/s [809.25-809.43]  38.1 W  0.047 J/tok  VRAM 2517 MiB
+ministral-3-14b--llamacpp pp2048   n=5 median   158.01 tok/s [157.97-158.16]  42.6 W  0.270 J/tok  VRAM 2844 MiB
+ministral-3-14b--llamacpp pp512    n=5 median   165.87 tok/s [165.71-165.91]  42.3 W  0.255 J/tok  VRAM 2596 MiB
+ministral-3-14b--ours    pp2048   n=5 median   208.92 tok/s [208.89-208.94]  40.2 W  0.192 J/tok  VRAM 3085 MiB
+ministral-3-14b--ours    pp512    n=5 median   218.40 tok/s [218.34-218.44]  39.5 W  0.181 J/tok  VRAM 3085 MiB
+qwen3guard-gen-4-llamacpp pp2048   n=5 median   478.21 tok/s [478.10-478.48]  41.9 W  0.088 J/tok  VRAM 3056 MiB
+qwen3guard-gen-4-llamacpp pp512    n=5 median   549.79 tok/s [549.52-550.22]  41.7 W  0.076 J/tok  VRAM 2832 MiB
+qwen3guard-gen-4-ours    pp2048   n=5 median   524.84 tok/s [524.77-525.01]  40.5 W  0.077 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours    pp512    n=5 median   582.98 tok/s [582.51-583.15]  38.6 W  0.066 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours-v3b pp2048   n=5 median   565.16 tok/s [565.06-565.49]  41.6 W  0.074 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours-v3b pp512    n=5 median   634.87 tok/s [634.31-635.32]  39.9 W  0.063 J/tok  VRAM 3327 MiB
+shieldstral-1.0--llamacpp pp2048   n=5 median   596.52 tok/s [596.19-596.79]  41.9 W  0.070 J/tok  VRAM 2602 MiB
+shieldstral-1.0--llamacpp pp512    n=5 median   673.53 tok/s [672.26-674.09]  41.4 W  0.062 J/tok  VRAM 2439 MiB
+shieldstral-1.0--ours    pp2048   n=5 median   594.52 tok/s [594.29-594.71]  38.6 W  0.065 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours    pp512    n=5 median   646.18 tok/s [645.63-646.58]  36.1 W  0.056 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours-v3b pp2048   n=5 median   698.17 tok/s [697.73-698.48]  41.7 W  0.060 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours-v3b pp512    n=5 median   773.63 tok/s [772.41-774.07]  39.7 W  0.051 J/tok  VRAM 2616 MiB
+ternary-bonsai-8-llamacpp pp2048   n=5 median   290.78 tok/s [290.74-290.86]  39.8 W  0.137 J/tok  VRAM 2724 MiB
+ternary-bonsai-8-llamacpp pp512    n=5 median   317.25 tok/s [317.14-317.42]  39.6 W  0.125 J/tok  VRAM 2500 MiB
+ternary-bonsai-8-ours    pp2048   n=5 median   317.71 tok/s [317.63-317.84]  39.0 W  0.123 J/tok  VRAM 2954 MiB
+ternary-bonsai-8-ours    pp512    n=5 median   338.17 tok/s [338.04-338.37]  37.9 W  0.112 J/tok  VRAM 2954 MiB
+ternary-bonsai-8-ours-v3b pp2048   n=5 median   377.99 tok/s [377.65-378.19]  42.1 W  0.111 J/tok  VRAM 2955 MiB
+ternary-bonsai-8-ours-v3b pp512    n=5 median   408.88 tok/s [408.07-409.16]  40.7 W  0.099 J/tok  VRAM 2954 MiB
+ministral-3-14b--ours-v3b pp512 r0: 240.31 tok/s  41.3 W  sclk 2301  56C  wait 0s
+ministral-3-14b--ours-v3b pp512 r1: 240.37 tok/s  41.3 W  sclk 2302  55C  wait 2s
+ministral-3-14b--ours-v3b pp512 r2: 240.40 tok/s  41.3 W  sclk 2302  55C  wait 2s
+ministral-3-14b--ours-v3b pp512 r3: 240.39 tok/s  41.3 W  sclk 2303  55C  wait 2s
+ministral-3-14b--ours-v3b pp512 r4: 240.39 tok/s  41.3 W  sclk 2301  54C  wait 2s
+ministral-3-14b--ours-v3b pp2048 r0: 228.83 tok/s  41.9 W  sclk 2299  57C  wait 2s
+ministral-3-14b--ours-v3b pp2048 r1: 228.75 tok/s  41.9 W  sclk 2301  57C  wait 2s
+ministral-3-14b--ours-v3b pp2048 r2: 228.65 tok/s  41.9 W  sclk 2297  58C  wait 2s
+ministral-3-14b--ours-v3b pp2048 r3: 228.58 tok/s  42.0 W  sclk 2300  58C  wait 2s
+ministral-3-14b--ours-v3b pp2048 r4: 228.55 tok/s  42.0 W  sclk 2299  59C  wait 2s
+bonsai-8b-q1_0-llamacpp  pp2048   n=5 median   267.88 tok/s [267.72-268.18]  42.4 W  0.158 J/tok  VRAM 1702 MiB
+bonsai-8b-q1_0-llamacpp  pp512    n=5 median   288.97 tok/s [288.74-289.22]  41.9 W  0.145 J/tok  VRAM 1478 MiB
+bonsai-8b-q1_0-ours      pp2048   n=5 median   350.77 tok/s [350.73-350.78]  41.3 W  0.118 J/tok  VRAM 1857 MiB
+bonsai-8b-q1_0-ours      pp512    n=5 median   376.04 tok/s [375.99-376.08]  39.5 W  0.105 J/tok  VRAM 1856 MiB
+bonsai-8b-q1_0-ours-v3b  pp2048   n=5 median   380.24 tok/s [380.03-380.65]  42.1 W  0.111 J/tok  VRAM 1857 MiB
+bonsai-8b-q1_0-ours-v3b  pp512    n=5 median   411.43 tok/s [411.35-411.70]  41.0 W  0.100 J/tok  VRAM 1856 MiB
+llama-3.2-3b-ins-llamacpp pp2048   n=5 median   653.62 tok/s [653.42-654.16]  41.9 W  0.064 J/tok  VRAM 2491 MiB
+llama-3.2-3b-ins-llamacpp pp512    n=5 median   729.52 tok/s [728.60-729.89]  40.9 W  0.056 J/tok  VRAM 2316 MiB
+llama-3.2-3b-ins-ours    pp2048   n=5 median   651.48 tok/s [651.28-651.68]  38.6 W  0.059 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours    pp512    n=5 median   705.96 tok/s [704.69-706.15]  36.3 W  0.051 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours-v3b pp2048   n=5 median   738.46 tok/s [737.93-738.65]  41.1 W  0.056 J/tok  VRAM 2517 MiB
+llama-3.2-3b-ins-ours-v3b pp512    n=5 median   809.31 tok/s [809.25-809.43]  38.1 W  0.047 J/tok  VRAM 2517 MiB
+ministral-3-14b--llamacpp pp2048   n=5 median   158.01 tok/s [157.97-158.16]  42.6 W  0.270 J/tok  VRAM 2844 MiB
+ministral-3-14b--llamacpp pp512    n=5 median   165.87 tok/s [165.71-165.91]  42.3 W  0.255 J/tok  VRAM 2596 MiB
+ministral-3-14b--ours    pp2048   n=5 median   208.92 tok/s [208.89-208.94]  40.2 W  0.192 J/tok  VRAM 3085 MiB
+ministral-3-14b--ours    pp512    n=5 median   218.40 tok/s [218.34-218.44]  39.5 W  0.181 J/tok  VRAM 3085 MiB
+ministral-3-14b--ours-v3b pp2048   n=5 median   228.65 tok/s [228.55-228.83]  41.9 W  0.183 J/tok  VRAM 3085 MiB
+ministral-3-14b--ours-v3b pp512    n=5 median   240.39 tok/s [240.31-240.40]  41.3 W  0.172 J/tok  VRAM 3084 MiB
+qwen3guard-gen-4-llamacpp pp2048   n=5 median   478.21 tok/s [478.10-478.48]  41.9 W  0.088 J/tok  VRAM 3056 MiB
+qwen3guard-gen-4-llamacpp pp512    n=5 median   549.79 tok/s [549.52-550.22]  41.7 W  0.076 J/tok  VRAM 2832 MiB
+qwen3guard-gen-4-ours    pp2048   n=5 median   524.84 tok/s [524.77-525.01]  40.5 W  0.077 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours    pp512    n=5 median   582.98 tok/s [582.51-583.15]  38.6 W  0.066 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours-v3b pp2048   n=5 median   565.16 tok/s [565.06-565.49]  41.6 W  0.074 J/tok  VRAM 3327 MiB
+qwen3guard-gen-4-ours-v3b pp512    n=5 median   634.87 tok/s [634.31-635.32]  39.9 W  0.063 J/tok  VRAM 3327 MiB
+shieldstral-1.0--llamacpp pp2048   n=5 median   596.52 tok/s [596.19-596.79]  41.9 W  0.070 J/tok  VRAM 2602 MiB
+shieldstral-1.0--llamacpp pp512    n=5 median   673.53 tok/s [672.26-674.09]  41.4 W  0.062 J/tok  VRAM 2439 MiB
+shieldstral-1.0--ours    pp2048   n=5 median   594.52 tok/s [594.29-594.71]  38.6 W  0.065 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours    pp512    n=5 median   646.18 tok/s [645.63-646.58]  36.1 W  0.056 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours-v3b pp2048   n=5 median   698.17 tok/s [697.73-698.48]  41.7 W  0.060 J/tok  VRAM 2616 MiB
+shieldstral-1.0--ours-v3b pp512    n=5 median   773.63 tok/s [772.41-774.07]  39.7 W  0.051 J/tok  VRAM 2616 MiB
+ternary-bonsai-8-llamacpp pp2048   n=5 median   290.78 tok/s [290.74-290.86]  39.8 W  0.137 J/tok  VRAM 2724 MiB
+ternary-bonsai-8-llamacpp pp512    n=5 median   317.25 tok/s [317.14-317.42]  39.6 W  0.125 J/tok  VRAM 2500 MiB
+ternary-bonsai-8-ours    pp2048   n=5 median   317.71 tok/s [317.63-317.84]  39.0 W  0.123 J/tok  VRAM 2954 MiB
+ternary-bonsai-8-ours    pp512    n=5 median   338.17 tok/s [338.04-338.37]  37.9 W  0.112 J/tok  VRAM 2954 MiB
+ternary-bonsai-8-ours-v3b pp2048   n=5 median   377.99 tok/s [377.65-378.19]  42.1 W  0.111 J/tok  VRAM 2955 MiB
+ternary-bonsai-8-ours-v3b pp512    n=5 median   408.88 tok/s [408.07-409.16]  40.7 W  0.099 J/tok  VRAM 2954 MiB
