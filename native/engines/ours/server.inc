@@ -74,6 +74,7 @@ static int serve(Engine& e, int argc, char** argv) {
   Vocab vocab(argv[2]);
   Generator G(e, spec, draft.empty() ? nullptr : draft.c_str());
   G.lazy_draft = true;  // first token before the draft model's catch-up
+  spec = G.spec;  // the generator may turn speculation off (Qwen3.5)
   if (spec) G.calibrate(0, 0, 1);  // pass costs measured now, not inside the first request (the KV cache is empty)
   std::mutex mu;  // one generation at a time (one GPU, one KV cache)
   httplib::Server srv;

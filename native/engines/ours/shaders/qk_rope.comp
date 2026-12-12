@@ -1,35 +1,40 @@
 #version 460
 #include "common.glsl"
 #include "kv.glsl"
-layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint HDIM = 128;  // head dim (= KVHD)
+layout(constant_id = 1) const uint NROT = 128;  // rotated dims (partial RoPE: the rest pass through)
+layout(constant_id = 2) const uint QS = 128;    // q floats per head (2 HDIM: gated attention, [q | gate] per head)
+layout(local_size_x_id = 0) in;
 // Workgroup h: [0, NH) query heads and [NH, NH+NKV) key heads get optional per-head RMSNorm, then RoPE;
-// [NH+NKV, NH+2*NKV) copy value heads into the cache. Head dim 128.
+// [NH+NKV, NH+2*NKV) copy value heads into the cache.
 // a0 q, a1 k, a2 v, a3 q_norm w, a4 k_norm w, a5 K cache, a6 V cache (this layer), a8 rope frequency per pair [64];
 // Batched (prefill): row tr = workgroup y, at position state[1] + tr; q/k/v are [T][heads][128]. Decode: y = 0.
 // u0 max ctx, u1 NH, u2 NKV, u3 flags (1: NEOX pairing (i, i+64), else adjacent (2i, 2i+1); 2: QK norm); f0 eps, f1 rope magnitude scale.
-shared float t[128];
-shared float red[2];
+shared float t[HDIM];
+shared float red[HDIM / 64];
 void main() {
   uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, tr = gl_WorkGroupID.y, pos = U32(pc.a7).v[1] + tr, NH = pc.u1, NKV = pc.u2;
-  if (h >= NH + NKV) { uint kv = h - NH - NKV; kvstore(pc.a6, pc.u0, NKV, kv * pc.u0 + pos, d, F32(pc.a2).v[(tr * NKV + kv) * 128 + d]); return; }
+  if (h >= NH + NKV) { uint kv = h - NH - NKV; kvstore(pc.a6, pc.u0, NKV, kv * pc.u0 + pos, d, F32(pc.a2).v[(tr * NKV + kv) * HDIM + d]); return; }
   bool isq = h < NH;
-  F32 src = F32(isq ? pc.a0 : pc.a1); uint idx = (isq ? tr * NH + h : tr * NKV + h - NH) * 128 + d;
+  F32 src = F32(isq ? pc.a0 : pc.a1); uint idx = isq ? (tr * NH + h) * QS + d : (tr * NKV + h - NH) * HDIM + d;
   float x = src.v[idx];
   if ((pc.u3 & 2u) != 0u) {
     float ss = subgroupAdd(x * x);
     if (subgroupElect()) red[gl_SubgroupID] = ss;
     barrier();
-    x *= inversesqrt((red[0] + red[1]) / 128.0 + pc.f0) * F32(isq ? pc.a3 : pc.a4).v[d];
+    float tot = 0.0; for (uint w = 0; w < HDIM / 64; w++) tot += red[w];
+    x *= inversesqrt(tot / float(HDIM) + pc.f0) * F32(isq ? pc.a3 : pc.a4).v[d];
   }
   t[d] = x;
   barrier();
   bool neox = (pc.u3 & 1u) != 0u;
-  uint i = neox ? (d & 63u) : (d >> 1), partner = neox ? (d ^ 64u) : (d ^ 1u);
-  bool lo = neox ? d < 64u : (d & 1u) == 0u;
-  float theta = float(pos) * F32(pc.a8).v[i];
+  const uint HR = NROT / 2;
+  uint i = neox ? (d & (HR - 1u)) : (d >> 1), partner = d < NROT ? (neox ? (d ^ HR) : (d ^ 1u)) : d;
+  bool lo = neox ? (d & HR) == 0u : (d & 1u) == 0u;
+  float theta = float(pos) * F32(pc.a8).v[min(i, HR - 1u)];
   float ang = fract(theta * 0.15915494309189535) * 6.283185307179586;  // range-reduce: GPU sin/cos lose accuracy on big angles
   float c = cos(ang) * pc.f1, s = sin(ang) * pc.f1, o = t[partner];
-  float y = lo ? x * c - o * s : o * s + x * c;
+  float y = d >= NROT ? x : lo ? x * c - o * s : o * s + x * c;
   if (isq) src.v[idx] = y;
   else kvstore(pc.a5, pc.u0, NKV, (h - NH) * pc.u0 + pos, d, y);
 }

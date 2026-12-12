@@ -1,0 +1,60 @@
+#version 460
+#include "common.glsl"
+#include "kv.glsl"
+layout(constant_id = 0) const uint S = 16;         // position splits
+layout(constant_id = 1) const uint MAXCHUNK = 256; // max positions per split
+layout(constant_id = 2) const uint G = 6;          // query heads per KV head (any count: the waves take turns)
+layout(constant_id = 3) const uint MINCH = 96;     // at least this many positions per split (short contexts: fewer splits)
+layout(constant_id = 4) const uint QS = 512;       // q floats per head (gated attention: [q 256 | gate 256])
+layout(local_size_x = 256) in;
+// attn_split for head dim 256 (Qwen3.5 attention layers): flash-decoding part 1, workgroup = (split, KV head).
+// Scores: 32 lanes x 8 dims per position, 8 positions in flight; weighted V: lane (c = tid / 8, r = tid % 8) takes dims
+// 8c .. 8c+7 of rows p0 + r, p0 + r + 8, ..., summed with an 8-lane clustered add. f16 cache only (KVHD = 256).
+// a0 = q, a1 = K cache, a2 = V cache, a3 = partial O [S][NH][256], a4 = partial (max, sum) [S][NH]; u0 = max ctx, u1 = NH, u2 = NKV,
+// u3 = row offset: row t (workgroup y) is at position state[1] + u3 + t (prefill runs the micro-batch in chunks).
+shared vec4 qv[G][64];
+shared float sc[G][MAXCHUNK];
+void main() {
+  uint NH = pc.u1, NKV = pc.u2;
+  uint kvh = gl_WorkGroupID.x % NKV, split = gl_WorkGroupID.x / NKV, tid = gl_LocalInvocationID.x;
+  uint t = gl_WorkGroupID.y, n = U32(pc.a7).v[1] + pc.u3 + t + 1, chunk = max((n + S - 1) / S, MINCH), p0 = split * chunk, p1 = min(n, p0 + chunk);
+  F32 MLb = F32(pc.a4);
+  uint hbase = (t * S + split) * NH + kvh * G;
+  if (p0 >= p1) {
+    for (uint i = tid; i < G; i += 256) { MLb.v[(hbase + i) * 2] = -1e30; MLb.v[(hbase + i) * 2 + 1] = 0.0; }
+    return;
+  }
+  for (uint i = tid; i < G * 64; i += 256) qv[i / 64][i % 64] = V4(pc.a0).v[((t * NH + kvh * G + i / 64) * QS) / 4 + i % 64];
+  barrier();
+  uint g = tid / 32, l = tid % 32;
+  for (uint p = p0 + g; p < p1; p += 8) {
+    vec4 k0, k1; float ks;
+    kloadf(pc.a1, pc.u0, NKV, kvh * pc.u0 + p, l, k0, k1, ks);
+    for (uint hh = 0; hh < G; hh++) {
+      float s = subgroupClusteredAdd(dot(k0, qv[hh][2 * l]) + dot(k1, qv[hh][2 * l + 1]), 32);
+      if (l == 0) sc[hh][p - p0] = s * 0.0625;  // 1/sqrt(256)
+    }
+  }
+  barrier();
+  uint lane = tid % 64, cnt = p1 - p0;
+  for (uint h = tid / 64; h < G; h += 4) {
+    float m = -1e30; for (uint i = lane; i < cnt; i += 64) m = max(m, sc[h][i]);
+    m = subgroupMax(m);
+    float sum = 0.0; for (uint i = lane; i < cnt; i += 64) { float e = exp(sc[h][i] - m); sc[h][i] = e; sum += e; }
+    sum = subgroupAdd(sum);
+    if (lane == 0) { MLb.v[(hbase + h) * 2] = m; MLb.v[(hbase + h) * 2 + 1] = sum; }
+  }
+  barrier();
+  uint c = tid / 8, r = tid % 8;
+  vec4 o0[G], o1[G];
+  for (uint hh = 0; hh < G; hh++) { o0[hh] = vec4(0); o1[hh] = vec4(0); }
+  for (uint p = p0 + r; p < p1; p += 8) {
+    vec4 v0, v1; float vs;
+    kloadf(pc.a2, pc.u0, NKV, kvh * pc.u0 + p, c, v0, v1, vs); uint i = p - p0;
+    for (uint hh = 0; hh < G; hh++) { float w = sc[hh][i]; o0[hh] += w * v0; o1[hh] += w * v1; }
+  }
+  for (uint hh = 0; hh < G; hh++) {
+    vec4 a = subgroupClusteredAdd(o0[hh], 8), b = subgroupClusteredAdd(o1[hh], 8);
+    if (r == 0) { uint base = (hbase + hh) * 64 + 2 * c; V4(pc.a3).v[base] = a; V4(pc.a3).v[base + 1] = b; }
+  }
+}

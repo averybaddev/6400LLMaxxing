@@ -129,10 +129,18 @@ static VkPipeline pipe(const std::string& name, std::vector<uint32_t> spec) {
 
 // ---- Model on the GPU ----
 struct Mat { uint32_t type, rows, K; uint64_t a0, a1, a2; };
-struct Layer { Mat q, k, v, o, gate, up, down; uint64_t attn_norm, ffn_norm, q_norm, k_norm; };
+struct Layer {
+  Mat q, k, v, o, gate, up, down; uint64_t attn_norm, ffn_norm, q_norm, k_norm;
+  uint32_t li = 0;  // index among the layers of its kind (KV cache slot, or recurrent state slot)
+  bool lin = false; Mat qkv, z, beta, alpha, sout; uint64_t conv_w = 0, gp = 0;  // Qwen3.5 linear attention (Gated DeltaNet)
+};
 
 struct Engine {
   uint32_t D, F, NL, NH, NKV, HD, NV;  // model shape
+  // Qwen3.5 hybrid: every interval-th layer is (gated) attention, the rest Gated DeltaNet with NKH key / NVH value heads of
+  // 128, conv over CD = 2 KD + VD channels. NATT layers own a KV cache, NLIN a recurrent state (conv + 128x128 per head).
+  bool hybrid = false; uint32_t NROT = 0, NKH = 0, NVH = 0, KD = 0, VD = 0, CD = 0, NATT = 0, NLIN = 0;
+  Buf ssm{}, convst{}; uint64_t lqkv = 0, lconv = 0, lz = 0, lba = 0, lout = 0;
   Gguf g; Buf weights, kv, act, host, rb; uint32_t maxctx; std::string name;
   std::vector<Layer> L; Mat embd, head; uint64_t out_norm, rope_a;
   // architecture details: RMS eps, NEOX vs adjacent RoPE pairs, QK norm, per-pair RoPE frequency, RoPE magnitude, BOS
@@ -158,6 +166,11 @@ struct Engine {
     const Tensor& t = g.get(n); if (t.type != GGML_F32 || t.ne[0] != len) die(("bad f32 tensor " + n).c_str());
     uint64_t a = place(len * 4); if (weights.map) memcpy(hostp(a), g.ptr(t), len * 4); return a;
   }
+  uint64_t f32n(const std::string& n, size_t len) {  // a whole f32 tensor of len values, any shape
+    const Tensor& t = g.get(n); if (t.type != GGML_F32 || (size_t)t.ne[0] * (t.ne[1] ? t.ne[1] : 1) != len) die(("bad f32 tensor " + n).c_str());
+    uint64_t a = place(len * 4); if (weights.map) memcpy(hostp(a), g.ptr(t), len * 4); return a;
+  }
+  std::vector<float> fvec(const std::string& n) { const Tensor& t = g.get(n); if (t.type != GGML_F32) die(("bad f32 tensor " + n).c_str()); const float* p = (const float*)g.ptr(t); return std::vector<float>(p, p + t.ne[0]); }
   uint64_t floats(const std::vector<float>& v) { uint64_t a = place(v.size() * 4); if (weights.map) memcpy(hostp(a), v.data(), v.size() * 4); return a; }
   Mat mat(const std::string& n, uint32_t K, uint32_t rows) {
     const Tensor& t = g.get(n);
@@ -209,37 +222,57 @@ struct Engine {
     embd = mat("token_embd.weight", D, NV); sysp = false; out_norm = f32("output_norm.weight", D);
     head = g.has("output.weight") ? mat("output.weight", D, NV) : embd;  // tied embeddings reuse token_embd as the LM head
     rope_a = floats(rope_freq);
+    uint32_t na = 0, nl = 0, interval = hybrid ? g.getn("qwen35.full_attention_interval", 4) : 1;
     for (uint32_t l = 0; l < NL; l++) {
       std::string b = "blk." + std::to_string(l) + ".";
       Layer& y = L[l];
-      y.q = mat(b + "attn_q.weight", D, NH * HD); y.k = mat(b + "attn_k.weight", D, NKV * HD); y.v = mat(b + "attn_v.weight", D, NKV * HD);
-      y.o = mat(b + "attn_output.weight", NH * HD, D);
+      y.lin = hybrid && (l + 1) % interval != 0; y.li = y.lin ? nl++ : na++;
+      if (y.lin) {
+        y.qkv = mat(b + "attn_qkv.weight", D, CD); y.z = mat(b + "attn_gate.weight", D, VD);
+        y.beta = mat(b + "ssm_beta.weight", D, NVH); y.alpha = mat(b + "ssm_alpha.weight", D, NVH); y.sout = mat(b + "ssm_out.weight", VD, D);
+        y.conv_w = f32n(b + "ssm_conv1d.weight", (size_t)4 * CD);
+        std::vector<float> gp = fvec(b + "ssm_dt.bias"), A = fvec(b + "ssm_a"), nw = fvec(b + "ssm_norm.weight");
+        if (gp.size() != NVH || A.size() != NVH || nw.size() != 128) die("bad DeltaNet parameter sizes");
+        gp.insert(gp.end(), A.begin(), A.end()); gp.insert(gp.end(), nw.begin(), nw.end()); y.gp = floats(gp);
+      } else {
+        y.q = mat(b + "attn_q.weight", D, NH * HD * (hybrid ? 2 : 1)); y.k = mat(b + "attn_k.weight", D, NKV * HD); y.v = mat(b + "attn_v.weight", D, NKV * HD);
+        y.o = mat(b + "attn_output.weight", NH * HD, D);
+        if (qknorm) { y.q_norm = f32(b + "attn_q_norm.weight", HD); y.k_norm = f32(b + "attn_k_norm.weight", HD); }
+      }
       y.gate = mat(b + "ffn_gate.weight", D, F); y.up = mat(b + "ffn_up.weight", D, F); y.down = mat(b + "ffn_down.weight", F, D);
-      y.attn_norm = f32(b + "attn_norm.weight", D); y.ffn_norm = f32(b + "ffn_norm.weight", D);
-      if (qknorm) { y.q_norm = f32(b + "attn_q_norm.weight", HD); y.k_norm = f32(b + "attn_k_norm.weight", HD); }
+      y.attn_norm = f32(b + "attn_norm.weight", D); y.ffn_norm = f32(b + (hybrid ? "post_attention_norm.weight" : "ffn_norm.weight"), D);
     }
+    NATT = na; NLIN = nl;
   }
 
   void hparams() {
     std::string arch = g.strs["general.architecture"];
-    if (arch != "qwen3" && arch != "llama" && arch != "mistral3") die(("unsupported architecture " + arch).c_str());
+    if (arch != "qwen3" && arch != "llama" && arch != "mistral3" && arch != "qwen35") die(("unsupported architecture " + arch).c_str());
+    hybrid = arch == "qwen35";
     auto key = [&](const char* k) { return arch + "." + k; };
     NL = g.getn(key("block_count")); D = g.getn(key("embedding_length")); F = g.getn(key("feed_forward_length"));
     NH = g.getn(key("attention.head_count")); NKV = g.getn(key("attention.head_count_kv"));
     HD = g.getn(key("attention.key_length"), D / NH); NV = g.get("token_embd.weight").ne[1];
     eps = g.getn(key("attention.layer_norm_rms_epsilon"));
-    if (HD != 128 || g.getn(key("attention.value_length"), HD) != 128) die("head dim must be 128");
-    if (NH % NKV || NH / NKV > 4) die("need 1-4 query heads per KV head");
+    if (g.getn(key("attention.value_length"), HD) != HD || (HD != 128 && !(hybrid && HD == 256))) die("head dim must be 128 (256: Qwen3.5)");
+    if (NH % NKV || NH / NKV > (hybrid ? 8u : 4u)) die("too many query heads per KV head");
+    NROT = g.getn(key("rope.dimension_count"), HD);
+    if (NROT > HD || (NROT & (NROT - 1))) die("rotated dims must be a power of two <= head dim");
+    if (hybrid) {
+      NKH = g.getn(key("ssm.group_count")); NVH = g.getn(key("ssm.time_step_rank")); KD = 128 * NKH; VD = g.getn(key("ssm.inner_size")); CD = 2 * KD + VD;
+      if (g.getn(key("ssm.state_size")) != 128 || VD != 128 * NVH || g.getn(key("ssm.conv_kernel")) != 4 || NVH % NKH) die("unsupported DeltaNet shape");
+      if (kv8) die("int8 KV cache: not supported for Qwen3.5 yet");
+    }
     if (D % 256 || F % 256) die("hidden sizes must be multiples of 256");
     // Llama-4-style query temperature (mistral3): 1 + s*ln(floor(pos / n_orig) + 1) is exactly 1 while pos < n_orig
     if (g.getn(key("attention.temperature_scale"), 0) != 0 && maxctx > g.getn(key("rope.scaling.original_context_length"), 0))
       die("attention temperature scaling would be active within the context: not supported");
-    neox = arch == "qwen3"; qknorm = g.has("blk.0.attn_q_norm.weight");
+    neox = arch == "qwen3" || hybrid; qknorm = hybrid || g.has("blk.0.attn_q_norm.weight");  // Qwen3.5: layer 0 is DeltaNet
     if (g.getn("tokenizer.ggml.add_bos_token", 0)) bos = g.getn("tokenizer.ggml.bos_token_id");
     eos = g.getn("tokenizer.ggml.eos_token_id", -1);
     // RoPE as ggml computes it, folded into one frequency per pair: base^(-2i/d), divided by llama3 rope_freqs,
     // with YaRN's interpolation/extrapolation ramp. Magnitude scale cancels to 1 for the YaRN settings llama.cpp uses here.
-    float base = g.getn(key("rope.freq_base"), 10000), theta_scale = powf(base, -2.0f / HD), fs = 1.0f, ext = 0.0f, c0 = 0, c1 = 0;
+    float base = g.getn(key("rope.freq_base"), 10000), theta_scale = powf(base, -2.0f / NROT), fs = 1.0f, ext = 0.0f, c0 = 0, c1 = 0;
     std::string scaling = g.strs.count(key("rope.scaling.type")) ? g.strs[key("rope.scaling.type")] : "none";
     if (scaling == "yarn") {
       float factor = g.getn(key("rope.scaling.factor")), orig = g.getn(key("rope.scaling.original_context_length"));
@@ -256,8 +289,8 @@ struct Engine {
     if (scaling == "linear") fs = 1.0f / g.getn(key("rope.scaling.factor"));
     const float* ff = nullptr;
     if (g.has("rope_freqs.weight")) ff = (const float*)g.ptr(g.get("rope_freqs.weight"));
-    rope_freq.resize(HD / 2); float th = 1.0f;
-    for (uint32_t i = 0; i < HD / 2; i++, th *= theta_scale) {
+    rope_freq.resize(NROT / 2); float th = 1.0f;
+    for (uint32_t i = 0; i < NROT / 2; i++, th *= theta_scale) {
       float extrap = th / (ff ? ff[i] : 1.0f), mix = 0;
       if (ext != 0) { float y = (float)(i - c0) / std::max(0.001f, c1 - c0); mix = (1 - std::min(1.0f, std::max(0.0f, y))) * ext; }
       rope_freq[i] = extrap * fs * (1 - mix) + extrap * mix;
@@ -272,15 +305,19 @@ struct Engine {
     weights.map = nullptr; weights.addr = 0; build();  // measure
     size_t total = used; weights = alloc(total, BAR); if (sused) sysw = alloc(sused, SYS); build();  // write
     munmap(g.map, g.size);
-    kv = alloc((size_t)2 * NL * kvbytes(), DEV);
-    act = alloc(((size_t)4 * D + 2 * NH * HD + 2 * NKV * HD + F + VMAX * SPLITS * NH * (HD + 2) + 64 * D) * 4 + 16 * 256, BAR);
+    kv = alloc((size_t)2 * NATT * kvbytes(), DEV);
+    if (hybrid) { ssm = alloc((size_t)NLIN * NVH * 128 * 128 * 4, DEV); convst = alloc((size_t)NLIN * CD * 3 * 4, DEV); }
+    act = alloc(((size_t)4 * D + 3 * NH * HD + 2 * NKV * HD + F + VMAX * SPLITS * NH * (HD + 2) + 64 * D + 2 * CD + 2 * VD + 2 * NVH) * 4 + 24 * 256, BAR);
     size_t o = 0; auto carve = [&](size_t n) { uint64_t a = act.addr + o; o += (n * 4 + 255) / 256 * 256; return a; };
-    x = carve(D); q = carve(NH * HD); k = carve(NKV * HD); v = carve(NKV * HD); att = carve(NH * HD); ffn = carve(F); opart = carve(VMAX * SPLITS * NH * HD); mlpart = carve(VMAX * SPLITS * NH * 2); partial = carve(64 * D);  // K-split partial sums: [KS][NC][rows], KS * NC <= 64
+    x = carve(D); q = carve(NH * HD * (hybrid ? 2 : 1)); k = carve(NKV * HD); v = carve(NKV * HD); att = carve(NH * HD); ffn = carve(F);
+    if (hybrid) { lqkv = carve(CD); lconv = carve(CD); lz = carve(VD); lba = carve(2 * NVH); lout = carve(VD); }  // before opart: inside OURS_DUMP
+    opart = carve(VMAX * SPLITS * NH * HD); mlpart = carve(VMAX * SPLITS * NH * 2); partial = carve(64 * D);  // K-split partial sums: [KS][NC][rows], KS * NC <= 64
     host = alloc(NV * 4 + (maxctx + 8) * 4 + 64, BAR);
     logits_a = host.addr; logits = (float*)host.map; state_a = host.addr + NV * 4; state = (uint32_t*)(host.map + NV * 4);
     vout_a = state_a + (maxctx + 8) * 4; vout = state + maxctx + 8;  // verify: argmax per row
     if (sused) fprintf(stderr, "token embeddings in system RAM: %.1f MiB\n", sused / 1048576.0);
     fprintf(stderr, "weights %.1f MiB, KV cache %.1f MiB (ctx %u%s)\n", total / 1048576.0, kv.size / 1048576.0, maxctx, kv8 ? ", int8" : "");
+    if (hybrid) fprintf(stderr, "hybrid: %u attention + %u DeltaNet layers, recurrent state %.1f MiB\n", NATT, NLIN, (ssm.size + convst.size) / 1048576.0);
   }
 
   // Launch shape per matrix kind: threads per row, rows per thread group, workgroup size. Overridable for tuning:
@@ -312,7 +349,11 @@ struct Engine {
     // matrix kinds this model actually uses; safe defaults (divide every row count we've met), then per-model tuning
     std::map<std::string, std::set<uint32_t>> rows;  // row counts per kind: a launch shape must divide all of them
     auto use = [&](const Mat& m, int mode) { std::string k = key(m.type, m.K, mode); cfg[k] = m.type == GGML_Q6_K ? Cfg{8, 1, 256} : Cfg{16, 1, 256}; rows[k].insert(m.rows); };
-    for (auto& y : L) { use(y.q, 0); use(y.k, 0); use(y.v, 0); use(y.o, 1); use(y.gate, 2); use(y.down, 1); }
+    for (auto& y : L) {
+      if (y.lin) { use(y.qkv, 0); use(y.z, 0); use(y.beta, 0); use(y.alpha, 0); use(y.sout, 1); }
+      else { use(y.q, 0); use(y.k, 0); use(y.v, 0); use(y.o, 1); }
+      use(y.gate, 2); use(y.down, 1);
+    }
     use(head, 0);
     if (getenv("OURS_LIST_KINDS")) {  // for tools/tune_matvec.py
       for (auto& [k, r] : rows) { printf("%s", k.c_str()); for (uint32_t x : r) printf(" %u", x); printf("\n"); }
@@ -329,8 +370,12 @@ struct Engine {
       P[k] = pipe("matvec_" + ty + "_t" + std::to_string(c.tpr) + ((q8 || ty == "q3k") && ty[2] == 'k' ? "_q8" : ""), {c.wg, K, 0, c.nr, norm, dual, add, c.ks, c.rb});
       if (c.ks > 1 && (mode != 1 || K % (256 * c.ks))) die(("K split only for add-out kinds with whole blocks: " + k).c_str());
     }
-    P["embed"] = pipe("embed", {D, embd.type == GGML_Q6_K ? 1u : embd.type == GGML_Q1_0 ? 2u : embd.type == GGML_Q2_0 ? 3u : embd.type == GGML_Q3_K ? 4u : 0u}); P["qk_rope"] = pipe("qk_rope", {0, 0, 0, 0, 0, 0, 0, 0, 0, kv8}); P["add_partials"] = pipe("add_partials", {});
-    { uint32_t mc = getenv("OURS_MINCH") ? atoi(getenv("OURS_MINCH")) : 96; P["attn_split"] = pipe("attn_split", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 0, 0, 0, 0, 0, kv8}); } P["attn_merge"] = pipe("attn_merge", {SPLITS}); P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
+    P["embed"] = pipe("embed", {D, embd.type == GGML_Q6_K ? 1u : embd.type == GGML_Q1_0 ? 2u : embd.type == GGML_Q2_0 ? 3u : embd.type == GGML_Q3_K ? 4u : 0u}); P["qk_rope"] = pipe("qk_rope", {HD, NROT, HD * (hybrid ? 2 : 1), 0, 0, 0, 0, 0, 0, kv8, 0, HD}); P["add_partials"] = pipe("add_partials", {});
+    { uint32_t mc = getenv("OURS_MINCH") ? atoi(getenv("OURS_MINCH")) : 96; P["attn_split"] = pipe("attn_split", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 0, 0, 0, 0, 0, kv8}); } P["attn_merge"] = pipe("attn_merge", {SPLITS, HD, hybrid});
+    if (hybrid) {
+      uint32_t mc = 96; P["attn_dec"] = pipe("attn_dec", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 2 * HD, 0, 0, 0, 0, 0, 0, HD});
+      P["gdn_conv"] = pipe("gdn_conv", {}); P["gdn_step"] = pipe("gdn_step", {NVH, NKH});
+    } P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
   }
   static const char* ty(uint32_t type) { return type == GGML_Q6_K ? "q6k" : type == GGML_Q3_K ? "q3k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k"; }
   static std::string key(uint32_t type, uint32_t K, int mode) {
@@ -382,6 +427,17 @@ struct Engine {
     } else dispatch(k.c_str(), groups, pc);
   }
 
+  // Qwen3.5 linear-attention layer (decode, T = 1): projections, conv, delta rule + gated norm, output; then the FFN.
+  void lin_layer(const Layer& y, uint32_t T) {
+    mv(y.qkv, 0, x, y.attn_norm, lqkv); mv(y.z, 0, x, y.attn_norm, lz); mv(y.beta, 0, x, y.attn_norm, lba); mv(y.alpha, 0, x, y.attn_norm, lba + NVH * 4); barrier();
+    PC c{}; c.a[0] = lqkv; c.a[1] = y.conv_w; c.a[2] = convst.addr + (uint64_t)y.li * CD * 3 * 4; c.a[3] = lconv; c.u0 = CD; c.u1 = T;
+    dispatch("gdn_conv", (CD + 255) / 256, c); barrier();
+    PC s{}; s.a[0] = lconv; s.a[1] = lba; s.a[2] = y.gp; s.a[3] = lz; s.a[4] = ssm.addr + (uint64_t)y.li * NVH * 128 * 128 * 4; s.a[5] = lout; s.u0 = T; s.u2 = NVH; s.f0 = eps;
+    dispatch("gdn_step", NVH, s); barrier();
+    mv(y.sout, 1, lout, 0, x); barrier();
+    mv(y.gate, 2, x, y.ffn_norm, ffn, &y.up); barrier();
+    mv(y.down, 1, ffn, 0, x); barrier();
+  }
   void record(bool profile = false, bool readback = false) {
     if (getenv("OURS_DUMP")) { dump_bytes = opart - x; dumpb = alloc(dump_bytes * 512, SYS); }
     if (profile) { VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 512; VK(vkCreateQueryPool(dev, &qi, nullptr, &qp)); }
@@ -397,12 +453,13 @@ struct Engine {
     const uint64_t kvl = kvbytes();
     for (uint32_t l = 0; l < NL; l++) {
       const Layer& y = L[l];
+      if (y.lin) { lin_layer(y, 1); continue; }
       mv(y.q, 0, x, y.attn_norm, q); mv(y.k, 0, x, y.attn_norm, k); mv(y.v, 0, x, y.attn_norm, v); barrier();  // q/k/v overlap
-      PC r{}; r.a[0] = q; r.a[1] = k; r.a[2] = v; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * l) * kvl; r.a[6] = kv.addr + (2 * l + 1) * kvl;
+      PC r{}; r.a[0] = q; r.a[1] = k; r.a[2] = v; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * y.li) * kvl; r.a[6] = kv.addr + (2 * y.li + 1) * kvl;
       r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
       dispatch("qk_rope", NH + 2 * NKV, r); barrier();
-      PC a{}; a.a[0] = q; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = att; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV;
-      dispatch("attn_split", NKV * SPLITS, a); barrier();
+      PC a{}; a.a[0] = q; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = att; a.a[6] = q; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV;
+      dispatch(hybrid ? "attn_dec" : "attn_split", NKV * SPLITS, a); barrier();
       dispatch("attn_merge", NH, a); barrier();
       mv(y.o, 1, att, 0, x); barrier();
       mv(y.gate, 2, x, y.ffn_norm, ffn, &y.up); barrier();
@@ -447,6 +504,7 @@ struct Engine {
     uint32_t tp[2] = {token, pos}; size_t so = state_a - host.addr;
     VkMemoryBarrier wb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
     vkCmdPipelineBarrier(scb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &wb, 0, nullptr, 0, nullptr);  // previous step done with state
+    if (hybrid && pos == 0) { vkCmdFillBuffer(scb, ssm.b, 0, VK_WHOLE_SIZE, 0); vkCmdFillBuffer(scb, convst.b, 0, VK_WHOLE_SIZE, 0); }  // a new sequence
     vkCmdUpdateBuffer(scb, host.b, so, 8, tp); vkCmdUpdateBuffer(scb, host.b, so + (2 + pos) * 4, 4, &token);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
     vkCmdPipelineBarrier(scb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
@@ -459,28 +517,31 @@ struct Engine {
   // ---- Prefill (Step 3): the prompt in micro-batches of up to UB tokens, int8 GEMMs ----
   static constexpr uint32_t UB = 512, LOGROWS = 64;
   uint32_t gtm = getenv("OURS_GTILE") ? getenv("OURS_GTILE")[0] - '0' : 4, gtn = getenv("OURS_GTILE") ? getenv("OURS_GTILE")[2] - '0' : 4;  // GEMM micro-tile, e.g. 4x8  // LOGROWS: rows per all-logits slice (check / kld)
-  Buf pf{}, pfl{}; uint64_t PX = 0, PS16, PQ8, PD8, PS8, PQ, PK, PV, PATT, PG, PU, PLOG;
+  Buf pf{}, pfl{}; uint64_t PB = 0, PX = 0, PS16, PQ8, PD8, PS8, PQ, PK, PV, PATT, PG, PU, PLOG;
   VkCommandPool ppool = VK_NULL_HANDLE; VkCommandBuffer pcb; std::vector<VkCommandBuffer> pcbs; uint32_t pci = 0;
 
   void pf_init() {
     if (PX) return;
-    uint32_t Kmax = std::max({D, F, NH * HD});
+    uint32_t Kmax = std::max({D, F, NH * HD, VD}), FC = std::max(F, CD);  // hybrid: PG / PU also hold DeltaNet qkv / conv out
     size_t n = 0; auto sz = [&](size_t b) { size_t o = n; n += (b + 255) / 256 * 256; return o; };
     size_t oX = sz((size_t)UB * D * 4), oQ8 = sz((size_t)UB * Kmax), oD8 = sz((size_t)UB * Kmax / 8), oS8 = sz((size_t)UB * Kmax / 8),
-           oQ = sz((size_t)UB * NH * HD * 4), oK = sz((size_t)UB * NKV * HD * 4), oV = sz((size_t)UB * NKV * HD * 4), oA = sz((size_t)UB * NH * HD * 4),
-           oG = sz((size_t)UB * F * 4), oU = sz((size_t)UB * F * 4), oL = sz((size_t)LOGROWS * NV * 4), o16 = sz((size_t)VMAX * Kmax / 16 * 4);
+           oQ = sz((size_t)UB * std::max(NH * HD * (hybrid ? 2 : 1), VD) * 4), oK = sz((size_t)UB * NKV * HD * 4), oV = sz((size_t)UB * NKV * HD * 4), oA = sz((size_t)UB * std::max(NH * HD, VD) * 4),
+           oG = sz((size_t)UB * FC * 4), oU = sz((size_t)UB * FC * 4), oB = sz((size_t)UB * 2 * NVH * 4), oL = sz((size_t)LOGROWS * NV * 4), o16 = sz((size_t)VMAX * Kmax / 16 * 4);
     pf = alloc(n, DEV); uint64_t b = pf.addr;
-    PX = b + oX; PQ8 = b + oQ8; PD8 = b + oD8; PS8 = b + oS8; PQ = b + oQ; PK = b + oK; PV = b + oV; PATT = b + oA; PG = b + oG; PU = b + oU; PLOG = b + oL; PS16 = b + o16;
+    PX = b + oX; PQ8 = b + oQ8; PD8 = b + oD8; PS8 = b + oS8; PQ = b + oQ; PK = b + oK; PV = b + oV; PATT = b + oA; PG = b + oG; PU = b + oU; PLOG = b + oL; PS16 = b + o16; PB = b + oB;
     VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     VK(vkCreateCommandPool(dev, &ci, nullptr, &ppool));
     pcbs.resize(96);  // one submission per layer: the kernel resets the GPU when a single job runs longer than ~2 s
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, ppool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, (uint32_t)pcbs.size()};
     VK(vkAllocateCommandBuffers(dev, &ai, pcbs.data()));
     auto gp = [&](const Mat& m) { for (int add = 0; add < 2; add++) { std::string k = gk(m, add); if (!P.count(k)) P[k] = pipe(std::string("gemm_") + ty(m.type) + "_" + std::to_string(gtm) + "x" + std::to_string(gtn), {m.K, (uint32_t)add}); } };
-    for (auto& y : L) { gp(y.q); gp(y.k); gp(y.v); gp(y.o); gp(y.gate); gp(y.up); gp(y.down); }
+    for (auto& y : L) {
+      if (y.lin) { gp(y.qkv); gp(y.z); gp(y.beta); gp(y.alpha); gp(y.sout); } else { gp(y.q); gp(y.k); gp(y.v); gp(y.o); }
+      gp(y.gate); gp(y.up); gp(y.down);
+    }
     gp(head);
-    for (uint32_t K : {D, NH * HD, F}) for (uint32_t mode = 0; mode < 3; mode++) P[qk(K, mode)] = pipe("quant_rows", {K, mode});
-    P["attn_prefill"] = pipe("attn_prefill", {NH / NKV, getenv("OURS_ATT32") ? 0u : 1u, 0, 0, 0, 0, 0, 0, 0, kv8});  // OURS_ATT32: fp32-only attention
+    for (uint32_t K : {D, NH * HD, F, hybrid ? VD : D}) for (uint32_t mode = 0; mode < 3; mode++) P[qk(K, mode)] = pipe("quant_rows", {K, mode});
+    if (!hybrid) P["attn_prefill"] = pipe("attn_prefill", {NH / NKV, getenv("OURS_ATT32") ? 0u : 1u, 0, 0, 0, 0, 0, 0, 0, kv8});  // OURS_ATT32: fp32-only attention
     fprintf(stderr, "prefill buffers %.1f MiB\n", n / 1048576.0);
   }
   static std::string gk(const Mat& m, bool add) { return std::string("gemm_") + ty(m.type) + std::to_string(m.K) + (add ? "a" : "w"); }
@@ -536,6 +597,11 @@ struct Engine {
   // steps() continue from position p0 + T exactly as after feed().
   void prefill_ub(const int32_t* toks, uint32_t T, uint32_t p0, bool last) {
     pf_run([&] {
+      if (hybrid && p0 == 0) {  // a new sequence: zero the recurrent state (set_state's barrier then orders it before the shaders)
+        VkMemoryBarrier wb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &wb, 0, nullptr, 0, nullptr);
+        vkCmdFillBuffer(cb, ssm.b, 0, VK_WHOLE_SIZE, 0); vkCmdFillBuffer(cb, convst.b, 0, VK_WHOLE_SIZE, 0);
+      }
       set_state(&p0, 1, 1); set_state((const uint32_t*)toks, 2 + p0, T);
       PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; dispatch("embed", T, e); barrier();
     }, false);
@@ -543,12 +609,37 @@ struct Engine {
     for (uint32_t l = 0; l < NL; l++) pf_run([&] {
       const Layer& y = L[l];
       quant(D, 1, PX, y.attn_norm, T); barrier();
-      gemm(y.q, false, T, PQ, NH * HD); gemm(y.k, false, T, PK, NKV * HD); gemm(y.v, false, T, PV, NKV * HD); barrier();
-      PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * l) * kvl; r.a[6] = kv.addr + (2 * l + 1) * kvl;
+      if (y.lin) {  // DeltaNet over the micro-batch: projections, conv, the recurrence token by token in one dispatch
+        gemm(y.qkv, false, T, PG, CD); gemm(y.z, false, T, PQ, VD); gemm(y.beta, false, T, PB, NVH); gemm(y.alpha, false, T, PB + (uint64_t)UB * NVH * 4, NVH); barrier();
+        PC c{}; c.a[0] = PG; c.a[1] = y.conv_w; c.a[2] = convst.addr + (uint64_t)y.li * CD * 3 * 4; c.a[3] = PU; c.u0 = CD; c.u1 = T;
+        dispatch("gdn_conv", (CD + 255) / 256, c); barrier();
+        PC st{}; st.a[0] = PU; st.a[1] = PB; st.a[2] = y.gp; st.a[3] = PQ; st.a[4] = ssm.addr + (uint64_t)y.li * NVH * 128 * 128 * 4; st.a[5] = PATT; st.u0 = T; st.u2 = UB * NVH; st.f0 = eps;
+        dispatch("gdn_step", NVH, st); barrier();
+        quant(VD, 0, PATT, 0, T); barrier();
+        gemm(y.sout, true, T, PX, D); barrier();
+        quant(D, 1, PX, y.ffn_norm, T); barrier();
+        gemm(y.gate, false, T, PG, F); gemm(y.up, false, T, PU, F); barrier();
+        quant(F, 2, PG, PU, T); barrier();
+        gemm(y.down, true, T, PX, D); barrier();
+        return;
+      }
+      const uint32_t QW = NH * HD * (hybrid ? 2 : 1);
+      gemm(y.q, false, T, PQ, QW); gemm(y.k, false, T, PK, NKV * HD); gemm(y.v, false, T, PV, NKV * HD); barrier();
+      PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * y.li) * kvl; r.a[6] = kv.addr + (2 * y.li + 1) * kvl;
       r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
       dispatch("qk_rope", NH + 2 * NKV, r, T); barrier();
-      PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = T;
-      dispatch("attn_prefill", NKV, a, (T + 3) / 4); barrier();
+      if (hybrid) {  // shortcut: decode attention over VMAX-row chunks (each row reads its whole prefix); a head-dim-256 prefill kernel would be faster
+        for (uint32_t c0 = 0; c0 < T; c0 += VMAX) {
+          uint32_t rows = std::min(VMAX, T - c0);
+          PC a{}; a.a[0] = PQ + (uint64_t)c0 * QW * 4; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT + (uint64_t)c0 * NH * HD * 4;
+          a.a[6] = a.a[0]; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV; a.u3 = c0;
+          dispatch("attn_dec", NKV * SPLITS, a, rows); barrier();
+          dispatch("attn_merge", NH, a, rows); barrier();
+        }
+      } else {
+        PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = T;
+        dispatch("attn_prefill", NKV, a, (T + 3) / 4); barrier();
+      }
       quant(NH * HD, 0, PATT, 0, T); barrier();
       gemm(y.o, true, T, PX, D); barrier();
       quant(D, 1, PX, y.ffn_norm, T); barrier();
@@ -637,7 +728,7 @@ struct Engine {
       const Layer& y = L[l];
       quant(D, 1, PX, y.attn_norm, T, true); barrier();
       mvb(y.q, 0, PQ, T); mvb(y.k, 0, PK, T); mvb(y.v, 0, PV, T); barrier();
-      PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * l) * kvl; r.a[6] = kv.addr + (2 * l + 1) * kvl;
+      PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * y.li) * kvl; r.a[6] = kv.addr + (2 * y.li + 1) * kvl;
       r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
       dispatch("qk_rope", NH + 2 * NKV, r, T); barrier();
       PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV;
@@ -670,6 +761,7 @@ struct Engine {
   // Runs tokens toks[0..T) at positions pos.. and returns the greedy pick after each (vout[0..T)). KV rows past what
   // the caller accepts are simply overwritten later. Afterwards state[1] = pos (the caller feeds or verifies next).
   const uint32_t* verify(const int32_t* toks, uint32_t T, uint32_t pos) {
+    if (hybrid) die("verify passes (speculative decoding) are not supported for Qwen3.5 yet");
     VkCommandBuffer c = verify_cb(T);
     std::swap(cb, scb_v);
     if (!vpool) {
@@ -769,6 +861,7 @@ struct Generator {
   struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; };
 
   Generator(Engine& en, uint32_t sp, const char* draft_model) : e(en), spec(sp) {
+    if (e.hybrid && spec) { fprintf(stderr, "note: no speculative decoding for Qwen3.5 yet: plain decoding\n"); spec = 0; }
     kmax = std::min<uint32_t>(getenv("OURS_DRAFT") ? atoi(getenv("OURS_DRAFT")) : 7, Engine::VMAX - 1);  // > 8 tokens cost two weight passes on this card
     nmin = getenv("OURS_NGRAM_MIN") ? atoi(getenv("OURS_NGRAM_MIN")) : 2;
     if (spec >= 2) {
@@ -831,6 +924,7 @@ struct Generator {
     Stats st; uint32_t np = prompt.size();
     if (!np || np + n + Engine::VMAX > e.maxctx) die("prompt empty or longer than the context");
     uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;  // reuse the KV cache for the common prefix
+    if (e.hybrid && c < kvn) c = 0;  // the recurrent state only exists for the whole history: reuse it only if all of it matches
     st.cached = c; h.assign(prompt.begin(), prompt.end());
     double tp = now(); e.prefill(h.data() + c, np - c, c);
     if (dm) dpos = std::min(dpos, c);
@@ -1022,6 +1116,15 @@ int main(int argc, char** argv) {
     double ppl = exp(s_nll / cnt), pplb = exp(s_nllb / cnt);
     printf("{\"positions\": %ld, \"ppl\": %.6f, \"ppl_base\": %.6f, \"ppl_ratio\": %.6f, \"mean_kld\": %.6f, \"kld_p99\": %.6f, \"max_kld\": %.6f, "
            "\"rms_dp_pct\": %.3f, \"same_top_p_pct\": %.3f}\n", cnt, ppl, pplb, ppl / pplb, s_kld / cnt, pct(0.99), klds.back(), 100 * sqrt(s_dp2 / cnt), 100.0 * same / cnt);
+  } else if (cmd == "hdump") {  // debugging: ours hdump <model> <ref.bin> <n> <out>: OURS_DUMP snapshots of every stage after each of n tokens
+    if (!e.dump_bytes) die("set OURS_DUMP=1");
+    FILE* f = fopen(argv[3], "rb"); int32_t nt, nv; fread(&nt, 4, 1, f); fread(&nv, 4, 1, f); std::vector<int32_t> toks(nt); fread(toks.data(), 4, nt, f); fclose(f);
+    uint32_t n = atoi(argv[4]); FILE* o = fopen(argv[5], "wb");
+    for (uint32_t i = 0; i < n; i++) { e.feed(toks[i], i); fwrite(e.dumpb.map, 1, e.stage.size() * e.dump_bytes, o); }
+    fclose(o);
+    for (auto& st : e.stage) printf("%s\n", st.c_str());
+    fprintf(stderr, "dump_bytes %zu stages %zu offsets: x 0 q %zu k %zu v %zu att %zu ffn %zu lqkv %zu lconv %zu lz %zu lba %zu lout %zu\n", e.dump_bytes, e.stage.size(),
+            e.q - e.x, e.k - e.x, e.v - e.x, e.att - e.x, e.ffn - e.x, e.lqkv - e.x, e.lconv - e.x, e.lz - e.x, e.lba - e.x, e.lout - e.x);
   } else if (cmd == "determinism") {  // ours determinism <model> <n_tokens> [passes]: the same input must give bit-identical logits
     uint32_t n = atoi(argv[3]), passes = argc > 4 ? atoi(argv[4]) : 3; std::vector<uint64_t> h0(n);
     std::vector<std::vector<uint64_t>> sh0(n);  // OURS_DUMP: per-stage hashes of pass 0

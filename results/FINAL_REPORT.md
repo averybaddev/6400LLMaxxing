@@ -85,6 +85,14 @@ paths (`tools/check_all.sh`: decode, prefill, verify 4/8, int8 KV; top-1 97-100%
 | Bonsai-8B | Q1_0 | 32.7 -> **87.5** | 289 -> **411** | KLD vs llama.cpp 0.00027 |
 | Ternary-Bonsai-8B | Q2_0 | 48.8 -> **54.3** | 317 -> **409** | KLD vs llama.cpp 0.00021 |
 | Ministral-3-14B (speed test quant) | Q1_0 | 18.7 -> **45.6** | 166 -> **240** | quality not meaningful (made for speed only) |
+| Bonsai-27B (Qwen3.5 hybrid, extra) | Q1_0 | 9.58 -> **27.0** | 78.0 -> **114** | KLD vs llama.cpp 0.00013, top-1 100%; ctx up to 3072 with prefill buffers |
+| Qwen3.5-0.8B (hybrid, extra) | Q4_K_M* | 131.1 -> **189.4** | 3105 -> 2966 | KLD 0.0006; *re-quantized from Q8_0 for testing |
+
+Qwen3.5 (extra, after the report): 3 of 4 layers are Gated DeltaNet (linear attention with a 128x128 state per head),
+every 4th is gated attention with head dim 256 and partial RoPE. New kernels: `gdn_conv` (causal conv + SiLU), `gdn_step`
+(the delta rule, state kept in registers across the micro-batch, plus the gated RMS norm), `attn_dec` (head dim 256, any
+GQA ratio); `qk_rope` / `attn_merge` / the KV cache took a head-dim parameter. llama.cpp's 27B prefill needs `-ub 64`
+(512 resets the GPU); its tg is far below bandwidth, ours reads the 3.4 GB of weights at ~100 GB/s.
 
 ## 3. Where the gains came from
 1. **One model, one GPU** (Step 2): fused kernels per matrix shape (norm into matvec input, residual add, gate/up + SiLU),
@@ -111,6 +119,6 @@ paths (`tools/check_all.sh`: decode, prefill, verify 4/8, int8 KV; top-1 97-100%
   tokens: f16 KV 5.38 -> 5.04 ms per token (now at the memory-bandwidth limit, ~117 GB/s), int8 KV 5.05 -> 3.71 ms. Short
   contexts got cheaper too (attention + merge at 128 tokens: 0.54 -> 0.47 ms). tg128 46.77 -> 46.96; all 9 models pass
   `tools/check_all.sh` (now also int8-KV decode and 2-token verify).
-- Qwen3.5 hybrid (linear attention) models such as Bonsai-27B are not supported yet.
+- Qwen3.5: speculative decoding (needs recurrent-state rollback), int8 KV, a head-dim-256 prefill attention kernel, splitting `<think>` in the server.
 - ROCm/HIP comparison (planned for after Vulkan): not done.
 - Q5_K and IQ formats are not supported (Q3_K_M mixes in Q5_K).

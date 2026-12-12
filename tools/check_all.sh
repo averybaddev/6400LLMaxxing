@@ -2,9 +2,10 @@
 # Regression check on every test model: logits vs llama.cpp (72-ish positions) through decode, prefill and verify passes.
 cd "$(dirname "$0")/.."
 O=build/native/engines/ours/ours; R=~/models/ref
+MODES=("" "OURS_KV8=1" "OURS_PREFILL=72" "OURS_VERIFY=2" "OURS_VERIFY=4" "OURS_VERIFY=8" "OURS_KV8=1 OURS_VERIFY=4")
 check() {  # model ref [env...]
   local m=$1 r=$2; shift 2
-  for mode in "" "OURS_KV8=1" "OURS_PREFILL=72" "OURS_VERIFY=2" "OURS_VERIFY=4" "OURS_VERIFY=8" "OURS_KV8=1 OURS_VERIFY=4"; do
+  for mode in "${MODES[@]}"; do
     printf "%-38s %-26s " "$(basename $m .gguf)" "${mode:-decode}"
     env "$@" $mode $O check $m $r 2>/dev/null | tail -1
   done
@@ -18,3 +19,7 @@ check /mnt/ssd1tb/models/Ternary-Bonsai-8B-Q2_0-upstream/Ternary-Bonsai-8B-Q2_0_
 check /mnt/ssd1tb/models/test-quants/Ministral-3-14B-Q1_0-speedtest.gguf $R/ref_Ministral-3-14B-Q1_0-speedtest.bin OURS_CTX=2048
 check /mnt/ssd1tb/models/Qwen3-8B-unsloth/Qwen3-8B-Q3_K_S.gguf $R/ref_Qwen3-8B-Q3_K_S.bin OURS_CTX=2048
 check /mnt/ssd1tb/models/Qwen3-0.6B-unsloth/Qwen3-0.6B-Q6_K.gguf $R/ref_Qwen3-0.6B-Q6_K.bin
+# Qwen3.5 hybrid (Gated DeltaNet): no int8 KV or verify passes yet
+MODES=("" "OURS_PREFILL=72" "OURS_PREFILL=40")
+check /mnt/ssd1tb/models/Qwen3.5-0.8B-unsloth/Qwen3.5-0.8B-Q4_K_M-requant.gguf $R/ref_Qwen3.5-0.8B-Q4_K_M-requant.bin
+check /mnt/ssd1tb/models/Bonsai-27B-GGUF/Bonsai-27B-Q1_0.gguf $R/ref_Bonsai-27B-Q1_0.bin OURS_CTX=2048

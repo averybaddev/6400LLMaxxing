@@ -1,8 +1,10 @@
 #version 460
 #include "common.glsl"
 layout(constant_id = 0) const uint S = 16;
-layout(local_size_x = 128) in;
-// Flash-decoding, part 2: combine the S partial results per query head. a3 = partial O, a4 = partial (max, sum), a5 = out [NH][128], u1 = NH. Workgroup y = query row.
+layout(constant_id = 1) const uint HDIM = 128;
+layout(constant_id = 2) const bool GATED = false;  // Qwen3.5: out *= sigmoid(gate), gate = a6 [NH][q | gate] per head
+layout(local_size_x_id = 1) in;
+// Flash-decoding, part 2: combine the S partial results per query head. a3 = partial O, a4 = partial (max, sum), a5 = out [NH][HDIM], u1 = NH. Workgroup y = query row.
 void main() {
   uint t = gl_WorkGroupID.y, h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, NH = pc.u1;
   F32 O = F32(pc.a3), MLb = F32(pc.a4);
@@ -11,7 +13,9 @@ void main() {
   for (uint s = 0; s < S; s++) {
     float m = MLb.v[((t * S + s) * NH + h) * 2];
     if (m <= -1e29) continue;  // empty split
-    float w = exp(m - gm); num += w * O.v[((t * S + s) * NH + h) * 128 + d]; den += w * MLb.v[((t * S + s) * NH + h) * 2 + 1];
+    float w = exp(m - gm); num += w * O.v[((t * S + s) * NH + h) * HDIM + d]; den += w * MLb.v[((t * S + s) * NH + h) * 2 + 1];
   }
-  F32(pc.a5).v[(t * NH + h) * 128 + d] = num / den;
+  float y = num / den;
+  if (GATED) y /= 1.0 + exp(-F32(pc.a6).v[(t * NH + h) * 2 * HDIM + HDIM + d]);
+  F32(pc.a5).v[(t * NH + h) * HDIM + d] = y;
 }
