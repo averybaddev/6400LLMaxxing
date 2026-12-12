@@ -9,7 +9,7 @@ layout(constant_id = 4) const uint QS = 512;       // q floats per head (gated a
 layout(local_size_x = 256) in;
 // attn_split for head dim 256 (Qwen3.5 attention layers): flash-decoding part 1, workgroup = (split, KV head).
 // Scores: 32 lanes x 8 dims per position, 8 positions in flight; weighted V: lane (c = tid / 8, r = tid % 8) takes dims
-// 8c .. 8c+7 of rows p0 + r, p0 + r + 8, ..., summed with an 8-lane clustered add. f16 cache only (KVHD = 256).
+// 8c .. 8c+7 of rows p0 + r, p0 + r + 8, ..., summed with an 8-lane clustered add. KVHD = 256, f16 or int8 cache.
 // a0 = q, a1 = K cache, a2 = V cache, a3 = partial O [S][NH][256], a4 = partial (max, sum) [S][NH]; u0 = max ctx, u1 = NH, u2 = NKV,
 // u3 = row offset: row t (workgroup y) is at position state[1] + u3 + t (prefill runs the micro-batch in chunks).
 shared vec4 qv[G][64];
@@ -31,7 +31,7 @@ void main() {
     vec4 k0, k1; float ks;
     kloadf(pc.a1, pc.u0, NKV, kvh * pc.u0 + p, l, k0, k1, ks);
     for (uint hh = 0; hh < G; hh++) {
-      float s = subgroupClusteredAdd(dot(k0, qv[hh][2 * l]) + dot(k1, qv[hh][2 * l + 1]), 32);
+      float s = subgroupClusteredAdd((dot(k0, qv[hh][2 * l]) + dot(k1, qv[hh][2 * l + 1])) * ks, 32);  // ks: int8 scale (1 for f16)
       if (l == 0) sc[hh][p - p0] = s * 0.0625;  // 1/sqrt(256)
     }
   }
@@ -51,7 +51,7 @@ void main() {
   for (uint p = p0 + r; p < p1; p += 8) {
     vec4 v0, v1; float vs;
     kloadf(pc.a2, pc.u0, NKV, kvh * pc.u0 + p, c, v0, v1, vs); uint i = p - p0;
-    for (uint hh = 0; hh < G; hh++) { float w = sc[hh][i]; o0[hh] += w * v0; o1[hh] += w * v1; }
+    for (uint hh = 0; hh < G; hh++) { float w = sc[hh][i] * vs; o0[hh] += w * v0; o1[hh] += w * v1; }
   }
   for (uint hh = 0; hh < G; hh++) {
     vec4 a = subgroupClusteredAdd(o0[hh], 8), b = subgroupClusteredAdd(o1[hh], 8);

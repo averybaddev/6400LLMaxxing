@@ -85,7 +85,7 @@ paths (`tools/check_all.sh`: decode, prefill, verify 4/8, int8 KV; top-1 97-100%
 | Bonsai-8B | Q1_0 | 32.7 -> **87.5** | 289 -> **411** | KLD vs llama.cpp 0.00027 |
 | Ternary-Bonsai-8B | Q2_0 | 48.8 -> **54.3** | 317 -> **409** | KLD vs llama.cpp 0.00021 |
 | Ministral-3-14B (speed test quant) | Q1_0 | 18.7 -> **45.6** | 166 -> **240** | quality not meaningful (made for speed only) |
-| Bonsai-27B (Qwen3.5 hybrid, extra) | Q1_0 | 9.58 -> **27.0** | 78.0 -> **114** | KLD vs llama.cpp 0.00013, top-1 100%; ctx up to 3072 with prefill buffers |
+| Bonsai-27B (Qwen3.5 hybrid, extra) | Q1_0 | 9.58 -> **27.0** | 78.0 -> **114** | KLD vs llama.cpp 0.00013, top-1 100%; full speed up to ctx 3072 (f16 KV) or 6144 (int8 KV) |
 | Qwen3.5-0.8B (hybrid, extra) | Q4_K_M* | 131.1 -> **189.4** | 3105 -> 2966 | KLD 0.0006; *re-quantized from Q8_0 for testing |
 
 Qwen3.5 (extra, after the report): 3 of 4 layers are Gated DeltaNet (linear attention with a 128x128 state per head),
@@ -99,6 +99,9 @@ writing it and keeps each layer's conv input and beta/alpha; `commit(n)` then re
 27B 26.1 -> 27.8, 26.5 -> 30.4, 26.6 -> 27.2. The 27B gains little: a 1-bit model's extra verify tokens are compute-bound
 on this card (~10-15 ms each vs 38 ms per decode step), its replies (with thinking) repeat little of the prompt, and a
 0.8B draft model does not fit next to it in 4 GB.
+int8 KV now also for head dim 256 (scales per 32 dims, as for 128): Bonsai-27B keeps full speed (pp512 114, tg128 27.0)
+up to ctx 6144 (f16 KV: 3072; 7168+ spills). Re-check of the 4B int8 KV after tonight's attention changes, wikitext
+KLD vs F16: 0.025666 (was 0.025660); f16 KV 0.025407.
 1-bit verify kernel (extra): with several rows per thread, each int8 input slice is read from LDS once for all rows (and
 both gate/up matrices). Verify of 4 / 8 tokens: Bonsai-8B 62.6 / 124.8 -> 24.0 / 36.4 ms (decode 12.3), Bonsai-27B
 82.8 / 232 -> 69.1 / 129.6 ms (decode 38.0). n-gram speculation, 256 tokens: Bonsai-8B summarize 83 -> 149 tok/s,
@@ -130,6 +133,6 @@ T=8 69.4 -> 42.0 ms; n-gram speculation code_edit 49.8 -> 57.3, summarize 52.7 -
   tokens: f16 KV 5.38 -> 5.04 ms per token (now at the memory-bandwidth limit, ~117 GB/s), int8 KV 5.05 -> 3.71 ms. Short
   contexts got cheaper too (attention + merge at 128 tokens: 0.54 -> 0.47 ms). tg128 46.77 -> 46.96; all 9 models pass
   `tools/check_all.sh` (now also int8-KV decode and 2-token verify).
-- Qwen3.5: int8 KV, a head-dim-256 prefill attention kernel, a Qwen3.5 draft model (state snapshot).
+- Qwen3.5: a head-dim-256 prefill attention kernel, a Qwen3.5 draft model (state snapshot).
 - ROCm/HIP comparison (planned for after Vulkan): not done.
 - Q5_K and IQ formats are not supported (Q3_K_M mixes in Q5_K).

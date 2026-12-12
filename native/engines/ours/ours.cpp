@@ -155,7 +155,7 @@ struct Engine {
   size_t used = 0, sused = 0; bool sysp = false; Buf sysw{};  // sysp: place into sysw (cached system RAM) instead of VRAM
   // KV cache: f16, or (OURS_KV8=1) int8 with an f16 scale per 32 dims (shaders/kv.glsl). Bytes of K (or V) per layer:
   bool kv8 = getenv("OURS_KV8") && atoi(getenv("OURS_KV8"));
-  uint64_t kvbytes() const { return (uint64_t)NKV * maxctx * (kv8 ? HD + 8 : HD * 2); }
+  uint64_t kvbytes() const { return (uint64_t)NKV * maxctx * (kv8 ? HD + HD / 16 : HD * 2); }
   uint64_t place(size_t n) {
     size_t& u = sysp ? sused : used; size_t o = u; u = (u + n + 255) / 256 * 256; return (sysp ? sysw.addr : weights.addr) + o;
   }
@@ -261,7 +261,6 @@ struct Engine {
     if (hybrid) {
       NKH = g.getn(key("ssm.group_count")); NVH = g.getn(key("ssm.time_step_rank")); KD = 128 * NKH; VD = g.getn(key("ssm.inner_size")); CD = 2 * KD + VD;
       if (g.getn(key("ssm.state_size")) != 128 || VD != 128 * NVH || g.getn(key("ssm.conv_kernel")) != 4 || NVH % NKH) die("unsupported DeltaNet shape");
-      if (kv8) die("int8 KV cache: not supported for Qwen3.5 yet");
     }
     if (D % 256 || F % 256) die("hidden sizes must be multiples of 256");
     // Llama-4-style query temperature (mistral3): 1 + s*ln(floor(pos / n_orig) + 1) is exactly 1 while pos < n_orig
@@ -373,7 +372,7 @@ struct Engine {
     P["embed"] = pipe("embed", {D, embd.type == GGML_Q6_K ? 1u : embd.type == GGML_Q1_0 ? 2u : embd.type == GGML_Q2_0 ? 3u : embd.type == GGML_Q3_K ? 4u : 0u}); P["qk_rope"] = pipe("qk_rope", {HD, NROT, HD * (hybrid ? 2 : 1), 0, 0, 0, 0, 0, 0, kv8, 0, HD}); P["add_partials"] = pipe("add_partials", {});
     { uint32_t mc = getenv("OURS_MINCH") ? atoi(getenv("OURS_MINCH")) : 96; P["attn_split"] = pipe("attn_split", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 0, 0, 0, 0, 0, kv8}); } P["attn_merge"] = pipe("attn_merge", {SPLITS, HD, hybrid});
     if (hybrid) {
-      uint32_t mc = 96; P["attn_dec"] = pipe("attn_dec", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 2 * HD, 0, 0, 0, 0, 0, 0, HD});
+      uint32_t mc = 96; P["attn_dec"] = pipe("attn_dec", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 2 * HD, 0, 0, 0, 0, kv8, 0, HD});
       P["gdn_conv"] = pipe("gdn_conv", {}); P["gdn_step"] = pipe("gdn_step", {NVH, NKH});
     } P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
   }
