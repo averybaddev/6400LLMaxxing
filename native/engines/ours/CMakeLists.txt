@@ -17,6 +17,11 @@ foreach(t 4 8 16 32 64)
       COMMAND glslc --target-env=vulkan1.3 -O -DTPR=${t}u ${CMAKE_CURRENT_SOURCE_DIR}/shaders/matvec_${k}.comp -o ${out}
       DEPENDS shaders/matvec_${k}.comp ${inc})
     list(APPEND SPV ${out})
+    set(out8 ${CMAKE_CURRENT_BINARY_DIR}/shaders/matvec_${k}_t${t}_q8.spv)  # int8 input + dot4 variant
+    add_custom_command(OUTPUT ${out8}
+      COMMAND glslc --target-env=vulkan1.3 -O -DTPR=${t}u -DQ8 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/matvec_${k}.comp -o ${out8}
+      DEPENDS shaders/matvec_${k}.comp ${inc} ${out})
+    list(APPEND SPV ${out8})
   endforeach()
 endforeach()
 add_custom_target(ours_shaders ALL DEPENDS ${SPV})

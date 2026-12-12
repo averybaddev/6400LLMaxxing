@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_integer_dot_product : require
 #include "common.glsl"
 layout(constant_id = 0) const uint WG = 256;
 layout(constant_id = 1) const uint K = 2560;
@@ -27,6 +28,18 @@ float chunk(uvec4 q, uvec4 h, uint j, vec4 xl[4], vec4 xh[4], float sl, float sh
   for (uint c = 0; c < 4; c++) { dl += dot(b4(q[c] & 0x0F0F0F0Fu), xl[c]); dh += dot(b4((q[c] >> 4) & 0x0F0F0F0Fu), xh[c]); }
   return dm.x * (a.x * dl + b.x * dh) - dm.y * (a.y * sl + b.y * sh);
 }
+#ifdef Q8
+// Same chunk with int8 input: p = first of the 16 low-nibble positions (the high nibbles are p + 32).
+float chunk8(uvec4 q, uvec4 h, uint j, uint p) {
+  vec2 dm = unpackHalf2x16(h.x), a = scale_min(h, 2 * j), b = scale_min(h, 2 * j + 1);
+  int il = 0, ih = 0; uint x4 = p / 4;
+  for (uint c = 0; c < 4; c++) {
+    il = dotPacked4x8AccSatEXT(int(q[c] & 0x0F0F0F0Fu), int(xq[x4 + c]), il);
+    ih = dotPacked4x8AccSatEXT(int((q[c] >> 4) & 0x0F0F0F0Fu), int(xq[x4 + 8 + c]), ih);
+  }
+  return dm.x * (a.x * xd[p / 32] * float(il) + b.x * xd[p / 32 + 1] * float(ih)) - dm.y * (a.y * xs16[p / 16] + b.y * xs16[p / 16 + 2]);
+}
+#endif
 
 void main() {
   const uint slice = gl_WorkGroupID.x % KS, rb = gl_WorkGroupID.x / KS;
@@ -40,6 +53,13 @@ void main() {
     for (uint r = 0; r < NR; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
     for (uint c = lane; c < CH; c += TPR) {
       uint lb = c >> 3, b = B0 + lb, i = c & 7, j = i >> 1, x4 = (lb * 256 + 64 * j + 16 * (i & 1)) / 4;
+#ifdef Q8
+      for (uint r = 0; r < NR; r++) {
+        uint blk = (row0 + r) * NB + b;
+        acc[r] += chunk8(Q.v[blk * 8 + i], H.v[blk], j, 4 * x4);
+        if (DUAL) acc2[r] += chunk8(Q2.v[blk * 8 + i], H2.v[blk], j, 4 * x4);
+      }
+#else
       vec4 xl[4], xh[4];
       for (uint k = 0; k < 4; k++) { xl[k] = xs[x4 + k]; xh[k] = xs[x4 + 8 + k]; }
       float sl = dot(xl[0] + xl[1] + xl[2] + xl[3], vec4(1.0)), sh = dot(xh[0] + xh[1] + xh[2] + xh[3], vec4(1.0));
@@ -48,6 +68,7 @@ void main() {
         acc[r] += chunk(Q.v[blk * 8 + i], H.v[blk], j, xl, xh, sl, sh);
         if (DUAL) acc2[r] += chunk(Q2.v[blk * 8 + i], H2.v[blk], j, xl, xh, sl, sh);
       }
+#endif
     }
     F32 O = F32(pc.a6);
     for (uint r = 0; r < NR; r++) {

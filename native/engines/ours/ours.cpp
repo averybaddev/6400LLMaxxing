@@ -256,6 +256,7 @@ struct Engine {
   struct Cfg { uint32_t tpr, nr, wg, ks = 1, rb = 1; };
   std::map<std::string, Cfg> cfg;
   std::string tuneDir;
+  bool q8 = getenv("OURS_Q8") && atoi(getenv("OURS_Q8"));  // int8 input + dot4 matvec (experiment)
   void apply_cfg(const std::string& s, const char* what) {  // "key=tpr,nr,wg[,ks[,rb]]" items separated by ';' or newlines
     std::string flat;  // drop '#' comment lines first, so comments may contain anything
     for (size_t p = 0; p < s.size();) {
@@ -291,7 +292,7 @@ struct Engine {
     for (auto& [k, c] : cfg) {
       int mode = k.back() - '0'; uint32_t K = std::stoul(k.substr(3, k.find('_') - 3));
       bool norm = mode != 1, dual = mode == 2, add = mode == 1;  // 0: norm in, 1: add out, 2: norm + dual silu
-      P[k] = pipe(k.substr(0, 3) == "q6k" ? "matvec_q6k_t" + std::to_string(c.tpr) : "matvec_q4k_t" + std::to_string(c.tpr), {c.wg, K, 0, c.nr, norm, dual, add, c.ks, c.rb});
+      P[k] = pipe((k.substr(0, 3) == "q6k" ? "matvec_q6k_t" : "matvec_q4k_t") + std::to_string(c.tpr) + (q8 ? "_q8" : ""), {c.wg, K, 0, c.nr, norm, dual, add, c.ks, c.rb});
       if (c.ks > 1 && (mode != 1 || K % (256 * c.ks))) die(("K split only for add-out kinds with whole blocks: " + k).c_str());
     }
     P["embed"] = pipe("embed", {D, embd.type == GGML_Q6_K}); P["qk_rope"] = pipe("qk_rope", {}); P["add_partials"] = pipe("add_partials", {});
@@ -425,7 +426,7 @@ static void init_vulkan() {
   std::vector<VkQueueFamilyProperties> qf(nq); vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qf.data());
   uint32_t fam = 0; while (!(qf[fam].queueFlags & VK_QUEUE_COMPUTE_BIT)) fam++;
   float prio = 1; VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, fam, 1, &prio};
-  VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES}; f13.subgroupSizeControl = VK_TRUE; f13.computeFullSubgroups = VK_TRUE;
+  VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES}; f13.subgroupSizeControl = VK_TRUE; f13.computeFullSubgroups = VK_TRUE; f13.shaderIntegerDotProduct = VK_TRUE;
   VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13}; f12.shaderFloat16 = VK_TRUE; f12.bufferDeviceAddress = VK_TRUE;
   VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12}; f11.storageBuffer16BitAccess = VK_TRUE;
   VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11}; f2.features.shaderInt64 = VK_TRUE;

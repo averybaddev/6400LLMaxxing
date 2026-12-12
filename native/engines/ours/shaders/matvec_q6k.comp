@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_integer_dot_product : require
 #include "common.glsl"
 layout(constant_id = 0) const uint WG = 256;
 layout(constant_id = 1) const uint K = 2560;
@@ -21,6 +22,17 @@ float unit(uvec4 A, uvec4 B, uvec4 C, uvec4 sc, float d, uint n, uint lh, uint x
   for (uint g = 0; g < 4; g++) {
     uint k = 8 * n + lh + 2 * g;
     float s = float(bitfieldExtract(int(sc[k >> 2]), int(8 * (k & 3)), 8));
+#ifdef Q8
+    uint p = 4 * (x4 + 8 * g);  // first of these 16 positions
+    int iq = 0;
+    for (uint c = 0; c < 4; c++) {
+      uint src = (g & 1) == 0 ? A[c] : B[c];
+      uint q = ((g < 2 ? src : src >> 4) & 0x0F0F0F0Fu) | (((C[c] >> (2 * g)) & 0x03030303u) << 4);
+      iq = dotPacked4x8AccSatEXT(int(q), int(xq[x4 + 8 * g + c]), iq);
+    }
+    tot += s * (xd[p / 32] * float(iq) - 32.0 * xs16[p / 16]);
+  }
+#else
     float dq = 0.0, sx = 0.0;
     for (uint c = 0; c < 4; c++) {
       uint src = (g & 1) == 0 ? A[c] : B[c];
@@ -31,6 +43,7 @@ float unit(uvec4 A, uvec4 B, uvec4 C, uvec4 sc, float d, uint n, uint lh, uint x
     }
     tot += s * (dq - 32.0 * sx);
   }
+#endif
   return d * tot;
 }
 
