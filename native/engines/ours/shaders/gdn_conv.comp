@@ -3,7 +3,7 @@
 layout(local_size_x = 256) in;
 // Gated DeltaNet (Qwen3.5 linear attention), step 1: causal depthwise conv (4 taps) + SiLU per channel, over T tokens.
 // a0 in [T][C], a1 taps [C][4] (tap 0 = oldest input), a2 state [C][3] (the last 3 inputs, oldest first; updated),
-// a3 out [T][C]. u0 = C, u1 = T.
+// a3 out [T][C]. u0 = C, u1 = T, u2 = 1: leave the state as it was (verify pass; commit_cb replays the accepted rows).
 void main() {
   uint c = gl_GlobalInvocationID.x, C = pc.u0;
   if (c >= C) return;
@@ -15,5 +15,5 @@ void main() {
     O.v[t * C + c] = y / (1.0 + exp(-y));
     s0 = s1; s1 = s2; s2 = x;
   }
-  S.v[c * 3] = s0; S.v[c * 3 + 1] = s1; S.v[c * 3 + 2] = s2;
+  if (pc.u2 == 0u) { S.v[c * 3] = s0; S.v[c * 3 + 1] = s1; S.v[c * 3 + 2] = s2; }
 }

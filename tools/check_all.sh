@@ -19,7 +19,7 @@ check /mnt/ssd1tb/models/Ternary-Bonsai-8B-Q2_0-upstream/Ternary-Bonsai-8B-Q2_0_
 check /mnt/ssd1tb/models/test-quants/Ministral-3-14B-Q1_0-speedtest.gguf $R/ref_Ministral-3-14B-Q1_0-speedtest.bin OURS_CTX=2048
 check /mnt/ssd1tb/models/Qwen3-8B-unsloth/Qwen3-8B-Q3_K_S.gguf $R/ref_Qwen3-8B-Q3_K_S.bin OURS_CTX=2048
 check /mnt/ssd1tb/models/Qwen3-0.6B-unsloth/Qwen3-0.6B-Q6_K.gguf $R/ref_Qwen3-0.6B-Q6_K.bin
-# Qwen3.5 hybrid (Gated DeltaNet): no int8 KV or verify passes yet
-MODES=("" "OURS_PREFILL=72" "OURS_PREFILL=40")
+# Qwen3.5 hybrid (Gated DeltaNet): no int8 KV yet; verify passes keep the state and commit() replays the accepted rows
+MODES=("" "OURS_PREFILL=72" "OURS_PREFILL=40" "OURS_VERIFY=2" "OURS_VERIFY=4" "OURS_VERIFY=8")
 check /mnt/ssd1tb/models/Qwen3.5-0.8B-unsloth/Qwen3.5-0.8B-Q4_K_M-requant.gguf $R/ref_Qwen3.5-0.8B-Q4_K_M-requant.bin
 check /mnt/ssd1tb/models/Bonsai-27B-GGUF/Bonsai-27B-Q1_0.gguf $R/ref_Bonsai-27B-Q1_0.bin OURS_CTX=2048

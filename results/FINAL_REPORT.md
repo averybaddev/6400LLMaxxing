@@ -93,6 +93,12 @@ every 4th is gated attention with head dim 256 and partial RoPE. New kernels: `g
 (the delta rule, state kept in registers across the micro-batch, plus the gated RMS norm), `attn_dec` (head dim 256, any
 GQA ratio); `qk_rope` / `attn_merge` / the KV cache took a head-dim parameter. llama.cpp's 27B prefill needs `-ub 64`
 (512 resets the GPU); its tg is far below bandwidth, ours reads the 3.4 GB of weights at ~100 GB/s.
+Speculative decoding on Qwen3.5 (n-gram drafts, greedy output identical): a verify pass reads the DeltaNet state without
+writing it and keeps each layer's conv input and beta/alpha; `commit(n)` then replays the n accepted rows into the state.
+256 tokens, one run, tok/s plain -> n-gram: 0.8B code_edit 183 -> 410, summarize 186 -> 341, story 186 -> 225;
+27B 26.1 -> 27.8, 26.5 -> 30.4, 26.6 -> 27.2. The 27B gains little: a 1-bit model's extra verify tokens are compute-bound
+on this card (~10-15 ms each vs 38 ms per decode step), its replies (with thinking) repeat little of the prompt, and a
+0.8B draft model does not fit next to it in 4 GB.
 
 ## 3. Where the gains came from
 1. **One model, one GPU** (Step 2): fused kernels per matrix shape (norm into matvec input, residual add, gate/up + SiLU),
@@ -119,6 +125,6 @@ GQA ratio); `qk_rope` / `attn_merge` / the KV cache took a head-dim parameter. l
   tokens: f16 KV 5.38 -> 5.04 ms per token (now at the memory-bandwidth limit, ~117 GB/s), int8 KV 5.05 -> 3.71 ms. Short
   contexts got cheaper too (attention + merge at 128 tokens: 0.54 -> 0.47 ms). tg128 46.77 -> 46.96; all 9 models pass
   `tools/check_all.sh` (now also int8-KV decode and 2-token verify).
-- Qwen3.5: speculative decoding (needs recurrent-state rollback), int8 KV, a head-dim-256 prefill attention kernel, splitting `<think>` in the server.
+- Qwen3.5: int8 KV, a head-dim-256 prefill attention kernel, a Qwen3.5 draft model (state snapshot), faster batched 1-bit matvec for verify.
 - ROCm/HIP comparison (planned for after Vulkan): not done.
 - Q5_K and IQ formats are not supported (Q3_K_M mixes in Q5_K).

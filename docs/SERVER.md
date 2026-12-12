@@ -14,6 +14,9 @@ OURS_CTX=4096 build/native/engines/ours/ours-server serve <model.gguf> [--port 8
 - Binds 127.0.0.1 by default. One generation at a time; a new request reuses the KV cache for the prefix it shares with
   the previous one (multi-turn chats only prefill the new turn), reported as `usage.prompt_tokens_details.cached_tokens`.
 
+Options also: `--reasoning-format deepseek|none` (default deepseek: a `<think>` block goes to `reasoning_content`, as
+llama-server does).
+
 Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`.
 Request fields: `messages` / `prompt`, `max_tokens` (or `max_completion_tokens`), `temperature` (0 = greedy; > 0 sampled;
 both use speculative decoding, exact for sampling), `top_p`, `top_k`, `seed`, `stop` (string or list), `stream`,

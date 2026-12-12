@@ -712,6 +712,7 @@ struct Engine {
     if (vcb.count(T)) return vcb[T];
     if (!q8) die("verify needs the int8 matvec path");
     pf_init();
+    if (hybrid && !vsave.size) vsave = alloc((size_t)NLIN * VMAX * (CD + 2 * NVH) * 4, DEV);
     VkCommandBuffer c; VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
     VK(vkAllocateCommandBuffers(dev, &ai, &c));
     std::swap(cb, c); VkQueryPool q0 = qp; qp = VK_NULL_HANDLE; stage.clear(); cur.clear();
@@ -727,13 +728,30 @@ struct Engine {
     for (uint32_t l = 0; l < NL; l++) {
       const Layer& y = L[l];
       quant(D, 1, PX, y.attn_norm, T, true); barrier();
+      if (y.lin) {  // DeltaNet: the state is read, not written; the layer's conv input and beta/alpha are kept for commit()
+        uint64_t sq = vsave.addr + (uint64_t)y.li * VMAX * (CD + 2 * NVH) * 4, sba = sq + (uint64_t)VMAX * CD * 4;
+        mvb(y.qkv, 0, sq, T); mvb(y.z, 0, PQ, T); mvb(y.beta, 0, sba, T); mvb(y.alpha, 0, sba + VMAX * NVH * 4, T); barrier();
+        PC c{}; c.a[0] = sq; c.a[1] = y.conv_w; c.a[2] = convst.addr + (uint64_t)y.li * CD * 3 * 4; c.a[3] = PU; c.u0 = CD; c.u1 = T; c.u2 = 1;
+        dispatch("gdn_conv", (CD + 255) / 256, c); barrier();
+        PC st{}; st.a[0] = PU; st.a[1] = sba; st.a[2] = y.gp; st.a[3] = PQ; st.a[4] = ssm.addr + (uint64_t)y.li * NVH * 128 * 128 * 4; st.a[5] = PATT;
+        st.u0 = T; st.u2 = VMAX * NVH; st.u3 = 1; st.f0 = eps;
+        dispatch("gdn_step", NVH, st); barrier();
+        quant(VD, 0, PATT, 0, T, true); barrier();
+        mvb(y.sout, 1, PX, T); barrier();
+        quant(D, 1, PX, y.ffn_norm, T, true); barrier();
+        mvb(y.gate, 2, PG, T, &y.up); barrier();
+        quant(F, 0, PG, 0, T, true); barrier();
+        mvb(y.down, 1, PX, T); barrier();
+        continue;
+      }
       mvb(y.q, 0, PQ, T); mvb(y.k, 0, PK, T); mvb(y.v, 0, PV, T); barrier();
       PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * y.li) * kvl; r.a[6] = kv.addr + (2 * y.li + 1) * kvl;
       r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
       dispatch("qk_rope", NH + 2 * NKV, r, T); barrier();
       PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV;
       // flash-decoding over all T rows at once (each K/V row read serves every token); OURS_VATT=0: one workgroup row per token
-      if (T <= 2 || (getenv("OURS_VATT") && !atoi(getenv("OURS_VATT")))) dispatch("attn_split", NKV * SPLITS, a, T);  // 2 rows: per-row split is cheaper
+      if (hybrid) { a.a[6] = PQ; dispatch("attn_dec", NKV * SPLITS, a, T); }  // head dim 256, gate in PQ (merge)
+      else if (T <= 2 || (getenv("OURS_VATT") && !atoi(getenv("OURS_VATT")))) dispatch("attn_split", NKV * SPLITS, a, T);  // 2 rows: per-row split is cheaper
       else {  // the prefill kernel (one key per lane, 4 tokens x G heads per wave) with the keys split SPLITS ways
         if (!P.count("attn_vsplit")) P["attn_vsplit"] = pipe("attn_prefill", {NH / NKV, getenv("OURS_ATT32") ? 0u : 1u, SPLITS, 0, 0, 0, 0, 0, 0, kv8});
         a.u2 = T; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, P["attn_vsplit"]); cur += (cur.empty() ? "" : "+") + std::string("attn_vsplit");
@@ -761,7 +779,6 @@ struct Engine {
   // Runs tokens toks[0..T) at positions pos.. and returns the greedy pick after each (vout[0..T)). KV rows past what
   // the caller accepts are simply overwritten later. Afterwards state[1] = pos (the caller feeds or verifies next).
   const uint32_t* verify(const int32_t* toks, uint32_t T, uint32_t pos) {
-    if (hybrid) die("verify passes (speculative decoding) are not supported for Qwen3.5 yet");
     VkCommandBuffer c = verify_cb(T);
     std::swap(cb, scb_v);
     if (!vpool) {
@@ -773,6 +790,11 @@ struct Engine {
     VK(vkResetCommandBuffer(cb, 0));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK(vkBeginCommandBuffer(cb, &bi));
+    if (hybrid && pos == 0) {  // a new sequence: zero the recurrent state (set_state's barrier orders it before the pass)
+      VkMemoryBarrier wb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &wb, 0, nullptr, 0, nullptr);
+      vkCmdFillBuffer(cb, ssm.b, 0, VK_WHOLE_SIZE, 0); vkCmdFillBuffer(cb, convst.b, 0, VK_WHOLE_SIZE, 0);
+    }
     set_state(&pos, 1, 1); set_state((const uint32_t*)toks, 2 + pos, T);
     VK(vkEndCommandBuffer(cb));
     VkCommandBuffer both[2] = {cb, c}; std::swap(cb, scb_v);
@@ -781,6 +803,33 @@ struct Engine {
     return vout;
   }
   VkCommandPool vpool = VK_NULL_HANDLE; VkCommandBuffer scb_v = VK_NULL_HANDLE;
+  // Qwen3.5 after a verify pass: replay the first n rows (the accepted tokens) of every DeltaNet layer into its state,
+  // from the inputs the pass kept. Other models: nothing to do (rejected KV rows are simply overwritten later).
+  Buf vsave{}; std::map<uint32_t, VkCommandBuffer> ccb;
+  void commit(uint32_t n) {
+    if (!hybrid || !n) return;
+    if (!ccb.count(n)) {
+      VkCommandBuffer c; VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+      VK(vkAllocateCommandBuffers(dev, &ai, &c));
+      std::swap(cb, c); VkQueryPool q0 = qp; qp = VK_NULL_HANDLE;
+      VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+      VK(vkBeginCommandBuffer(cb, &bi));
+      barrier();
+      for (const Layer& y : L) if (y.lin) {
+        uint64_t sq = vsave.addr + (uint64_t)y.li * VMAX * (CD + 2 * NVH) * 4, sba = sq + (uint64_t)VMAX * CD * 4;
+        PC cv{}; cv.a[0] = sq; cv.a[1] = y.conv_w; cv.a[2] = convst.addr + (uint64_t)y.li * CD * 3 * 4; cv.a[3] = PU; cv.u0 = CD; cv.u1 = n;
+        dispatch("gdn_conv", (CD + 255) / 256, cv); barrier();
+        PC st{}; st.a[0] = PU; st.a[1] = sba; st.a[2] = y.gp; st.a[3] = PQ; st.a[4] = ssm.addr + (uint64_t)y.li * NVH * 128 * 128 * 4; st.a[5] = PATT;
+        st.u0 = n; st.u2 = VMAX * NVH; st.f0 = eps;  // (outputs land in scratch: only the state matters here)
+        dispatch("gdn_step", NVH, st); barrier();
+      }
+      VK(vkEndCommandBuffer(cb));
+      std::swap(cb, c); qp = q0; stage.clear(); cur.clear();
+      ccb[n] = c;
+    }
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &ccb[n];
+    VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
+  }
   // Logits of the last decode step or prefill (last row), into cached RAM (sampling).
   const float* logits_now() {
     if (!pfl.size) pfl = alloc((size_t)LOGROWS * NV * 4, SYS);
@@ -861,12 +910,13 @@ struct Generator {
   struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; };
 
   Generator(Engine& en, uint32_t sp, const char* draft_model) : e(en), spec(sp) {
-    if (e.hybrid && spec) { fprintf(stderr, "note: no speculative decoding for Qwen3.5 yet: plain decoding\n"); spec = 0; }
+    if (e.hybrid && spec >= 2) { fprintf(stderr, "note: no draft model for Qwen3.5 yet: n-gram drafts only\n"); spec = 1; }
     kmax = std::min<uint32_t>(getenv("OURS_DRAFT") ? atoi(getenv("OURS_DRAFT")) : 7, Engine::VMAX - 1);  // > 8 tokens cost two weight passes on this card
     nmin = getenv("OURS_NGRAM_MIN") ? atoi(getenv("OURS_NGRAM_MIN")) : 2;
     if (spec >= 2) {
       if (!draft_model) die("spec 2/3 need a draft model (OURS_DRAFT_MODEL)");
       dm = new Engine; dm->tuneDir = e.tuneDir; dm->load(draft_model, e.maxctx); dm->pipelines(); dm->record();
+      if (dm->hybrid) die("a Qwen3.5 draft model is not supported yet (its recurrent state cannot roll back)");
       if (dm->NV != e.NV) fprintf(stderr, "note: draft vocab %u, target %u\n", dm->NV, e.NV);
     }
   }
@@ -926,6 +976,8 @@ struct Generator {
     uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;  // reuse the KV cache for the common prefix
     if (e.hybrid && c < kvn) c = 0;  // the recurrent state only exists for the whole history: reuse it only if all of it matches
     st.cached = c; h.assign(prompt.begin(), prompt.end());
+    // Qwen3.5: calibration's decode step would write the recurrent state, so it runs first, at position 0 (the prefill then starts over)
+    if (spec && !cost[1] && e.hybrid) { calibrate(prompt[0], 0); c = 0; st.cached = 0; }
     double tp = now(); e.prefill(h.data() + c, np - c, c);
     if (dm) dpos = std::min(dpos, c);
     // eager: the draft model's KV joins the prompt now (counted as prefill, as llama.cpp does); lazy (server): it catches up
@@ -964,14 +1016,17 @@ struct Generator {
         }
         if (next < 0) next = draw(L + (size_t)a * e.NV);
       }
-      ema(cost[in.size()], now() - ts, 0.2);
       if (getenv("OURS_SPECDBG")) { fprintf(stderr, "pos %u src %d dpos %u:", pos, src, dpos); for (size_t i = 0; i < d.size(); i++) fprintf(stderr, " %d/%u", d[i], o[i]); if (sp) fprintf(stderr, " (sampled)"); fprintf(stderr, " -> %u\n", a); }
       // each draft token tried is one Bernoulli trial: accepted ones succeed, the first rejected one fails
       for (uint32_t i = 0; i < std::min<uint32_t>(a + 1, d.size()); i++) alpha[src] += ((i < a ? 1.0 : 0.0) - alpha[src]) * 0.1;
       st.vsteps++; st.drafted += d.size(); st.accepted += a;
       uint32_t base = pos;
       for (uint32_t i = 0; i < a && go && st.made < n; i++) { h.push_back(d[i]); st.made++; kvn = base + 1 + i; go = emit(d[i]); }
-      if (!go || st.made >= n) { kvn = std::min<uint32_t>(kvn + 1, base + a + 1); break; }  // KV holds the accepted drafts too
+      bool stop = !go || st.made >= n;
+      uint32_t keep = stop ? std::min<uint32_t>(kvn + 1, base + a + 1) : base + a + 1;  // KV holds the accepted drafts too
+      e.commit(keep - base);  // Qwen3.5: the recurrent state takes exactly the kept tokens
+      ema(cost[in.size()], now() - ts, 0.2);
+      if (stop) { kvn = keep; break; }
       pos += a + 1; tok = next;
       if (dm) dpos = std::min(dpos, pos);  // draft KV past the accepted tokens holds rejected ones
     }
@@ -1003,6 +1058,9 @@ static int samptest() {
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "samptest") return samptest();
+#ifdef OURS_SERVER
+  if (argc == 2 && std::string(argv[1]) == "thinktest") return thinktest();
+#endif
   if (argc < 3 || (argc < 4 && std::string(argv[1]) != "serve")) die("usage: ours check <model> <ref.bin> | ours bench <model> <n_prompt> <n_gen> | ours gen ... | ours-server serve <model> [options]");
   std::string exe = argv[0]; spvDir = exe.substr(0, exe.rfind('/') + 1) + "shaders";
   std::string cmd = argv[1];
@@ -1036,7 +1094,7 @@ int main(int argc, char** argv) {
       const float* o;
       if (i < lb) { skipped++; continue; }
       if (vt && i >= npf) {
-        if ((i - npf) % vt == 0) { int T = std::min(vt, n - i); vo = e.verify(&toks[i], T, i); slice = e.verify_logits(T); v0 = i; }
+        if ((i - npf) % vt == 0) { int T = std::min(vt, n - i); vo = e.verify(&toks[i], T, i); slice = e.verify_logits(T); e.commit(T); v0 = i; }
         o = slice + (size_t)(i - v0) * e.NV;
         int ao = 0; for (uint32_t v = 0; v < e.NV; v++) if (o[v] > o[ao]) ao = v;
         if ((int)vo[i - v0] != ao) fprintf(stderr, "pos %d: GPU verify argmax %u != CPU argmax %d\n", i, vo[i - v0], ao);

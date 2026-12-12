@@ -2,6 +2,7 @@
 // Tokenizer and chat template come from libllama (vocabulary only, no weights); HTTP is cpp-httplib, JSON nlohmann.
 //   ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--spec 0-3] [--draft D.gguf] [--alias name]
 //   (--spec default: 1 n-gram, or 3 n-gram + draft model when --draft is given)
+//   [--reasoning-format deepseek|none] (default deepseek: a <think> block goes to reasoning_content, as llama-server does)
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions (stream or not).
 // temperature 0 (default): greedy; > 0: sampled (temperature, top_k, top_p, seed). Speculative decoding in both.
 // One generation at a time; consecutive requests reuse the KV cache for their common prefix.
@@ -62,12 +63,67 @@ static size_t utf8_whole(const std::string& s) {
   return n;
 }
 
+// Splits a reply into reasoning (<think> ... </think>) and content, as llama-server's --reasoning-format deepseek does.
+// Pieces arrive in order; a possible tag start is held back until the next piece decides it.
+struct ThinkSplit {
+  bool think, started = false, lstrip = false; std::string buf;  // lstrip: drop newlines right after </think>
+  explicit ThinkSplit(bool open) : think(open) {}  // open: the prompt already opened the block (Qwen3 / Qwen3.5 templates)
+  template <class Out> void put(const std::string& d, Out out, bool last = false) {  // out(text, reasoning?)
+    buf += d;
+    for (;;) {
+      if (!started && !think) {  // the reply itself may open the block (after leading whitespace)
+        size_t w = buf.find_first_not_of(" \n"); if (w == std::string::npos) { if (last) break; return; }
+        std::string r = buf.substr(w);
+        if (r.compare(0, 7, "<think>") == 0) { buf = r.substr(7); think = true; started = true; continue; }
+        if (!last && std::string("<think>").compare(0, r.size(), r) == 0) return;  // could still become the tag
+        started = true;
+      }
+      if (think) {
+        size_t f = buf.find("</think>");
+        if (f != std::string::npos) {
+          if (f) out(buf.substr(0, f), true);
+          buf.erase(0, f + 8); think = false; started = true; lstrip = true;
+          continue;
+        }
+        size_t keep = last ? 0 : std::min<size_t>(7, buf.size()), n = utf8_whole(buf.substr(0, buf.size() - keep));
+        if (n) { out(buf.substr(0, n), true); buf.erase(0, n); }
+        return;
+      }
+      break;
+    }
+    if (lstrip) { size_t w = buf.find_first_not_of('\n'); if (w == std::string::npos) { buf.clear(); return; } buf.erase(0, w); lstrip = false; }
+    if (!buf.empty()) { out(buf, false); buf.clear(); }
+  }
+};
+
+// ours-server thinktest: ThinkSplit gives the same split however the reply is cut into pieces.
+static int thinktest() {
+  struct Case { bool open; std::string in, r, c; };
+  std::vector<Case> cs = {{true, "plan it\n</think>\n\nAnswer: 42", "plan it\n", "Answer: 42"},
+                          {false, "\n<think>why</think>Yes", "why", "Yes"},
+                          {false, "No tags here <think> inline", "", "No tags here <think> inline"},
+                          {true, "unfinished thought", "unfinished thought", ""},
+                          {false, "<thi", "", "<thi"}};
+  int bad = 0;
+  for (auto& c : cs)
+    for (size_t a = 0; a <= c.in.size(); a++) for (size_t b = a; b <= c.in.size(); b++) {
+      ThinkSplit ts(c.open); std::string r, t;
+      auto o = [&](const std::string& x, bool isr) { (isr ? r : t) += x; };
+      ts.put(c.in.substr(0, a), o); ts.put(c.in.substr(a, b - a), o); ts.put(c.in.substr(b), o, true);
+      if (r != c.r || t != c.c) { if (!bad++) fprintf(stderr, "thinktest: '%s' cut %zu/%zu -> r='%s' c='%s'\n", c.in.c_str(), a, b, r.c_str(), t.c_str()); }
+    }
+  printf("thinktest: %s\n", bad ? "FAIL" : "ok");
+  return bad ? 1 : 0;
+}
+
 static int serve(Engine& e, int argc, char** argv) {
-  std::string host = "127.0.0.1", alias = e.name, draft; int port = 8090; int spec = -1;
+  std::string host = "127.0.0.1", alias = e.name, draft, rformat = "deepseek"; int port = 8090; int spec = -1;
   for (int i = 3; i + 1 < argc; i += 2) {
     std::string k = argv[i], v = argv[i + 1];
     if (k == "--host") host = v; else if (k == "--port") port = atoi(v.c_str()); else if (k == "--spec") spec = atoi(v.c_str());
-    else if (k == "--draft") draft = v; else if (k == "--alias") alias = v; else die(("unknown option " + k).c_str());
+    else if (k == "--draft") draft = v; else if (k == "--alias") alias = v;
+    else if (k == "--reasoning-format") { rformat = v; if (v != "deepseek" && v != "none") die("--reasoning-format: deepseek or none"); }
+    else die(("unknown option " + k).c_str());
   }
   if (spec < 0) spec = draft.empty() ? 1 : 3;  // default: n-gram drafts, plus the draft model when one is given
   if (spec >= 2 && draft.empty()) die("--spec 2/3 need --draft");
@@ -116,7 +172,16 @@ static int serve(Engine& e, int argc, char** argv) {
 
     // Runs the generation; out(delta) gets text pieces as they become final (false = client gone).
     // the stream provider runs after this handler returns: request state is copied, only server-lifetime objects are referenced
-    auto run = [=, &mu, &G, &vocab](const std::function<bool(const std::string&)>& out, std::string& all, std::string& finish, Generator::Stats& st) {
+    // chat with --reasoning-format deepseek: the <think> block goes to out(text, true) (reasoning_content), the rest to out(text, false)
+    std::string tail = text.substr(text.size() > 16 ? text.size() - 16 : 0); while (!tail.empty() && (tail.back() == '\n' || tail.back() == ' ')) tail.pop_back();
+    bool split = chat && rformat == "deepseek", opened = tail.size() >= 7 && tail.compare(tail.size() - 7, 7, "<think>") == 0;
+    auto run = [=, &mu, &G, &vocab](const std::function<bool(const std::string&, bool)>& out0, std::string& all, std::string& rall, std::string& finish, Generator::Stats& st) {
+      ThinkSplit ts(opened); bool ok2 = true;
+      auto out = [&](const std::string& d, bool last = false) {
+        if (!split) { all += d; return out0(d, false); }
+        ts.put(d, [&](const std::string& x, bool r) { (r ? rall : all) += x; if (!out0(x, r)) ok2 = false; }, last);
+        return ok2;
+      };
       std::lock_guard<std::mutex> lk(mu);
       std::string pend; size_t hold = 0; for (auto& s2 : stops) hold = std::max(hold, s2.size() - 1);
       finish = "length"; bool alive = true;
@@ -126,12 +191,12 @@ static int serve(Engine& e, int argc, char** argv) {
         for (auto& s2 : stops) { size_t f = pend.find(s2); if (f != std::string::npos) { pend.resize(f); finish = "stop"; } }
         size_t ok = utf8_whole(pend);
         if (finish != "stop") ok = ok > hold ? utf8_whole(pend.substr(0, ok - hold)) : 0;  // keep a possible stop-string start
-        if (ok) { std::string d = pend.substr(0, ok); pend.erase(0, ok); all += d; if (!out(d)) alive = false; }
+        if (ok) { std::string d = pend.substr(0, ok); pend.erase(0, ok); if (!out(d)) alive = false; }
         return finish != "stop" && alive;
       };
       Sampler smp(temp, top_p, top_k, seed);
       st = G.generate(prompt, maxt, emit, temp > 0 ? &smp : nullptr);
-      if (alive && !pend.empty()) { all += pend; out(pend); }
+      if (alive) out(pend, true);  // the rest, and whatever the splitter held back
     };
     auto usage = [=](const Generator::Stats& st) {
       return json{{"prompt_tokens", prompt.size()}, {"completion_tokens", st.made}, {"total_tokens", prompt.size() + st.made},
@@ -150,11 +215,11 @@ static int serve(Engine& e, int argc, char** argv) {
     };
 
     if (!stream) {
-      std::string all, finish; Generator::Stats st;
-      run([](const std::string&) { return true; }, all, finish, st);
+      std::string all, rall, finish; Generator::Stats st;
+      run([](const std::string&, bool) { return true; }, all, rall, finish, st);
       json j = {{"id", id}, {"object", chat ? "chat.completion" : "text_completion"}, {"created", created}, {"model", alias},
                 {"usage", usage(st)}, {"timings", timings(st)}};
-      j["choices"] = json::array({chat ? json{{"index", 0}, {"message", {{"role", "assistant"}, {"content", all}}}, {"finish_reason", finish}}
+      j["choices"] = json::array({chat ? json{{"index", 0}, {"message", rall.empty() ? json{{"role", "assistant"}, {"content", all}} : json{{"role", "assistant"}, {"content", all}, {"reasoning_content", rall}}}, {"finish_reason", finish}}
                                        : json{{"index", 0}, {"text", all}, {"finish_reason", finish}}});
       res.set_content(j.dump(), "application/json");
       return;
@@ -163,8 +228,8 @@ static int serve(Engine& e, int argc, char** argv) {
     res.set_chunked_content_provider("text/event-stream", [=](size_t, httplib::DataSink& sink) {
       auto send = [&](const std::string& s2) { return sink.write(s2.data(), s2.size()); };
       if (chat && !send(chunk({{"role", "assistant"}, {"content", ""}}, nullptr))) { sink.done(); return true; }
-      std::string all, finish; Generator::Stats st;
-      run([&](const std::string& d) { return send(chunk({{"content", d}}, nullptr)); }, all, finish, st);
+      std::string all, rall, finish; Generator::Stats st;
+      run([&](const std::string& d, bool r) { return send(chunk({{r ? "reasoning_content" : "content", d}}, nullptr)); }, all, rall, finish, st);
       send(chunk(json::object(), finish));
       if (usage_chunk) {
         json u = {{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", alias}, {"choices", json::array()},

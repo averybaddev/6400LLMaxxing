@@ -10,7 +10,7 @@ layout(local_size_x = 256) in;
 //   out = rmsnorm(o) * w * silu(z),  g = softplus(alpha + dt_bias) * A,  beta = sigmoid(beta_raw).
 // a0 conv out [T][C] (q at key head kh: kh*128, k: 128*NKH + kh*128, v: 256*NKH + h*128), a1 beta_raw [T][NVH] (alpha_raw
 // at a1 + u2 floats, same layout), a2 params [dt_bias NVH | A NVH | norm w 128], a3 z [T][128*NVH], a4 state, a5 out [T][128*NVH].
-// u0 = T, f0 = eps.
+// u0 = T, u3 = 1: leave the state as it was (verify pass), f0 = eps.
 shared float qs[128], ks[128], red[4], part[2][128];
 void main() {
   const uint KD = 128 * NKH, VD = 128 * NVH, C = 2 * KD + VD;
@@ -50,5 +50,5 @@ void main() {
     }
     barrier();
   }
-  for (uint m = 0; m < 64; m++) St.v[sb + m * 128] = s[m];
+  if (pc.u3 == 0u) for (uint m = 0; m < 64; m++) St.v[sb + m * 128] = s[m];
 }

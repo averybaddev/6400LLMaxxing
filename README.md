@@ -13,8 +13,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4
 native/engines/llamacpp/build.sh   # the baseline (and libllama for ours-server's tokenizer)
 ```
 Needs the Vulkan SDK (glslc) and Mesa RADV. Supported weights: Q4_K, Q6_K, Q3_K, Q1_0, Q2_0 (GGUF); architectures qwen3,
-llama, mistral3 (head dim 128), and qwen35 (Qwen3.5 hybrid: Gated DeltaNet + gated attention, head dim 256; no
-speculative decoding or int8 KV for it yet).
+llama, mistral3 (head dim 128), and qwen35 (Qwen3.5 hybrid: Gated DeltaNet + gated attention, head dim 256; n-gram
+speculative decoding, no int8 KV or draft model for it yet).
 
 ## Run
 ```
