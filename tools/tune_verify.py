@@ -11,7 +11,7 @@ kinds = [l.split()[0] for l in subprocess.run([OURS, "profile", MODEL, "16"], ca
                                               env=dict(os.environ, OURS_LIST_KINDS="1")).stdout.splitlines()]
 best = {}
 for T in range(2, 9):
-    for tpr, nr, wg in itertools.product([4, 8, 16, 32], [1, 2], [256, 512]):
+    for tpr, nr, wg in itertools.product([4, 8, 16, 32], [1, 2, 4], [256, 512]):
         keys = [f"{k}_n{T}" for k in kinds]  # K split is chosen by the engine (LDS budget)
         env = dict(os.environ, OURS_VPROF="1", OURS_CFG=";".join(f"{k}={tpr},{nr},{wg},1,1" for k in keys))
         try: out = subprocess.run([OURS, "vbench", MODEL, "200", str(T)], capture_output=True, text=True, env=env, timeout=120).stdout

@@ -99,6 +99,10 @@ writing it and keeps each layer's conv input and beta/alpha; `commit(n)` then re
 27B 26.1 -> 27.8, 26.5 -> 30.4, 26.6 -> 27.2. The 27B gains little: a 1-bit model's extra verify tokens are compute-bound
 on this card (~10-15 ms each vs 38 ms per decode step), its replies (with thinking) repeat little of the prompt, and a
 0.8B draft model does not fit next to it in 4 GB.
+1-bit verify kernel (extra): with several rows per thread, each int8 input slice is read from LDS once for all rows (and
+both gate/up matrices). Verify of 4 / 8 tokens: Bonsai-8B 62.6 / 124.8 -> 24.0 / 36.4 ms (decode 12.3), Bonsai-27B
+82.8 / 232 -> 69.1 / 129.6 ms (decode 38.0). n-gram speculation, 256 tokens: Bonsai-8B summarize 83 -> 149 tok/s,
+code_edit 77 -> 88; Bonsai-27B summarize 26.3 -> 31.9, code_edit 25.9 -> 28.4. Decode keeps the old path (1% faster there).
 
 ## 3. Where the gains came from
 1. **One model, one GPU** (Step 2): fused kernels per matrix shape (norm into matvec input, residual add, gate/up + SiLU),
@@ -125,6 +129,6 @@ on this card (~10-15 ms each vs 38 ms per decode step), its replies (with thinki
   tokens: f16 KV 5.38 -> 5.04 ms per token (now at the memory-bandwidth limit, ~117 GB/s), int8 KV 5.05 -> 3.71 ms. Short
   contexts got cheaper too (attention + merge at 128 tokens: 0.54 -> 0.47 ms). tg128 46.77 -> 46.96; all 9 models pass
   `tools/check_all.sh` (now also int8-KV decode and 2-token verify).
-- Qwen3.5: int8 KV, a head-dim-256 prefill attention kernel, a Qwen3.5 draft model (state snapshot), faster batched 1-bit matvec for verify.
+- Qwen3.5: int8 KV, a head-dim-256 prefill attention kernel, a Qwen3.5 draft model (state snapshot).
 - ROCm/HIP comparison (planned for after Vulkan): not done.
 - Q5_K and IQ formats are not supported (Q3_K_M mixes in Q5_K).
