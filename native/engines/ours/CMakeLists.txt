@@ -1,5 +1,5 @@
 set(SPV)
-foreach(s matvec_q4k matvec_q6k embed qk_rope attn_split attn_merge add_partials argmax checksum)
+foreach(s matvec_q4k matvec_q6k embed qk_rope attn_split attn_merge add_partials argmax checksum quant_rows attn_prefill)
   set(out ${CMAKE_CURRENT_BINARY_DIR}/shaders/${s}.spv)
   file(GLOB inc ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.glsl)
   add_custom_command(OUTPUT ${out}
@@ -22,6 +22,23 @@ foreach(t 4 8 16 32 64)
       COMMAND glslc --target-env=vulkan1.3 -O -DTPR=${t}u -DQ8 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/matvec_${k}.comp -o ${out8}
       DEPENDS shaders/matvec_${k}.comp ${inc} ${out})
     list(APPEND SPV ${out8})
+  endforeach()
+endforeach()
+# prefill GEMM per weight type
+foreach(q q4k:4 q6k:6 q10:1 q20:2)
+  string(REPLACE ":" ";" qq ${q})
+  list(GET qq 0 name)
+  list(GET qq 1 qt)
+  foreach(tile 4x4 4x8 8x4 8x8)  # threads' output micro-tile TM x TN
+    string(REPLACE "x" ";" tt ${tile})
+    list(GET tt 0 tm)
+    list(GET tt 1 tn)
+    set(out ${CMAKE_CURRENT_BINARY_DIR}/shaders/gemm_${name}_${tile}.spv)
+    add_custom_command(OUTPUT ${out}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders
+      COMMAND glslc --target-env=vulkan1.3 -O -DQT=${qt} -DTM=${tm} -DTN=${tn} ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gemm.comp -o ${out}
+      DEPENDS shaders/gemm.comp ${inc})
+    list(APPEND SPV ${out})
   endforeach()
 endforeach()
 # Q1_0 / Q2_0 matvec (int8 input only)

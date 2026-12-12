@@ -1,0 +1,35 @@
+#version 460
+#include "common.glsl"
+// Prefill: turns float activation rows into int8 rows for the GEMM (per 32 values: scale = absmax / 127, like llama.cpp's q8_1).
+// One workgroup per row t. MODE 0: plain; 1: RMSNorm * weight first; 2: silu(a) * b first (the FFN gate/up product).
+// a0 = input rows f32 [T][K], a1 = norm weight [K] (mode 1) or b rows [T][K] (mode 2),
+// a2 = out int8 [T][K] (4 per uint), a3 = out scale [T][K/32], a4 = out scale * sum of the 32 int8 values [T][K/32]. f0 = eps.
+layout(constant_id = 0) const uint K = 2560;
+layout(constant_id = 1) const uint MODE = 0;
+layout(local_size_x = 256) in;
+shared float red[4];
+void main() {
+  uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, r4 = t * (K / 4);
+  V4 X = V4(pc.a0), B = V4(pc.a1); U32 Q = U32(pc.a2); F32 Dd = F32(pc.a3), S = F32(pc.a4);
+  float sc = 1.0;
+  if (MODE == 1) {
+    float ss = 0.0;
+    for (uint i = tid; i < K / 4; i += 256) { vec4 v = X.v[r4 + i]; ss += dot(v, v); }
+    ss = subgroupAdd(ss);
+    if (subgroupElect()) red[gl_SubgroupID] = ss;
+    barrier();
+    sc = inversesqrt((red[0] + red[1] + red[2] + red[3]) / float(K) + pc.f0);
+  }
+  // 8 consecutive lanes hold one 32-value block; K / 4 is a multiple of 8, so whole clusters leave the loop together
+  for (uint i = tid; i < K / 4; i += 256) {
+    vec4 v = X.v[r4 + i];
+    if (MODE == 1) v *= sc * B.v[i];
+    if (MODE == 2) v = v / (1.0 + exp(-v)) * B.v[r4 + i];
+    vec4 a = abs(v);
+    float d = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8) / 127.0;
+    ivec4 q = ivec4(round(v * (d > 0.0 ? 1.0 / d : 0.0)));
+    Q.v[r4 + i] = uint(q.x & 0xFF) | (uint(q.y & 0xFF) << 8) | (uint(q.z & 0xFF) << 16) | (uint(q.w & 0xFF) << 24);
+    int s = subgroupClusteredAdd(q.x + q.y + q.z + q.w, 8);
+    if ((i & 7u) == 0u) { Dd.v[t * (K / 32) + i / 8] = d; S.v[t * (K / 32) + i / 8] = d * float(s); }
+  }
+}

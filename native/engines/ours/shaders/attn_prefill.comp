@@ -1,0 +1,62 @@
+#version 460
+#include "common.glsl"
+// Prefill attention, causal, flash-style. Workgroup = one wave = (KV head, 4 consecutive queries): its R = 4 * G rows
+// (query, head) share every K/V read. Keys go in chunks of 64, one key per lane:
+//   scores: lane = key, 16 dot products against the rows' q (q in LDS, read as broadcasts);
+//   online softmax per row with subgroup max/sum; p to LDS;
+//   P.V: lane = 2 of the 128 output dims, accumulating all R rows.
+// a0 = q [T][NH][128] f32 after RoPE, a1 = K cache, a2 = V cache (this layer), a5 = out [T][NH][128];
+// a7 = state ([1] = position of row 0); u0 = max ctx, u1 = NH, u2 = T.
+layout(constant_id = 0) const uint G = 4;
+layout(local_size_x = 64) in;
+const uint QB = 4, R = QB * G;  // queries per workgroup, rows
+shared vec4 qs[R][32];          // q rows, f32
+shared vec4 ps[R][16];          // this chunk's p per row, 64 keys
+void main() {
+  uint kvh = gl_WorkGroupID.x, t0 = gl_WorkGroupID.y * QB, lane = gl_LocalInvocationID.x, NH = pc.u1, T = pc.u2;
+  uint p0 = U32(pc.a7).v[1];
+  for (uint i = lane; i < R * 32; i += 64) {
+    uint r = i / 32, q = min(t0 + r / G, T - 1u), h = kvh * G + r % G;
+    qs[r][i % 32] = V4(pc.a0).v[(q * NH + h) * 32 + i % 32] * 0.08838834764831845;  // 1/sqrt(128) folded into q
+  }
+  barrier();
+  U4 Kc = U4(pc.a1); U32 Vc = U32(pc.a2);
+  uint nk = p0 + min(t0 + QB, T);  // keys this workgroup needs: 0 .. pos(last query)
+  float m[R], l[R]; vec2 o[R];
+  for (uint r = 0; r < R; r++) { m[r] = -1e30; l[r] = 0.0; o[r] = vec2(0); }
+  for (uint c0 = 0; c0 < nk; c0 += 64) {
+    uint key = c0 + lane;
+    float s[R];
+    for (uint r = 0; r < R; r++) s[r] = 0.0;
+    uint kr = (kvh * pc.u0 + min(key, nk - 1u)) * 16;
+    for (uint sl = 0; sl < 4; sl++) {  // 32 dims at a time
+      vec4 k[8];
+      for (uint u = 0; u < 4; u++) {
+        uvec4 w = Kc.v[kr + 4 * sl + u];
+        k[2 * u] = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y)); k[2 * u + 1] = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
+      }
+      for (uint r = 0; r < R; r++) for (uint u = 0; u < 8; u++) s[r] += dot(k[u], qs[r][8 * sl + u]);
+    }
+    for (uint r = 0; r < R; r++) {
+      uint pos = p0 + t0 + r / G;  // causal: this row sees keys 0..pos
+      float sv = key <= pos ? s[r] : -1e30;
+      float mx = max(m[r], subgroupMax(sv));
+      float p = key <= pos ? exp(sv - mx) : 0.0, a = exp(m[r] - mx);
+      l[r] = l[r] * a + subgroupAdd(p); m[r] = mx; o[r] *= a;
+      ps[r][lane / 4][lane % 4] = p;
+    }
+    subgroupMemoryBarrierShared(); subgroupBarrier();
+    uint cnt = min(64u, nk - c0);
+    for (uint k4 = 0; k4 < cnt; k4 += 4) {
+      vec2 v[4];
+      for (uint j = 0; j < 4; j++) v[j] = unpackHalf2x16(Vc.v[(kvh * pc.u0 + min(c0 + k4 + j, nk - 1u)) * 64 + lane]);
+      for (uint r = 0; r < R; r++) { vec4 pp = ps[r][k4 / 4]; o[r] += pp.x * v[0] + pp.y * v[1] + pp.z * v[2] + pp.w * v[3]; }
+    }
+    subgroupMemoryBarrierShared(); subgroupBarrier();
+  }
+  F32 O = F32(pc.a5);
+  for (uint r = 0; r < R; r++) {
+    uint q = t0 + r / G;
+    if (q < T) { uint base = (q * NH + kvh * G + r % G) * 128 + 2 * lane; vec2 res = o[r] / l[r]; O.v[base] = res.x; O.v[base + 1] = res.y; }
+  }
+}

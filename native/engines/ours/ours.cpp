@@ -332,12 +332,13 @@ struct Engine {
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
   }
-  void dispatch(const char* p, uint32_t groups, PC pc) {
+  void dispatch(const std::string& p, uint32_t groups, PC pc, uint32_t gy = 1) {
+    if (!P.count(p)) die(("no pipeline " + p).c_str());
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, P[p]);
     cur += (cur.empty() ? "" : "+") + std::string(p);
     pc.a[7] = state_a;
     vkCmdPushConstants(cb, playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-    vkCmdDispatch(cb, groups, 1, 1);
+    vkCmdDispatch(cb, groups, gy, 1);
     if (serial) barrier();  // debugging: no two dispatches may overlap
   }
   bool serial = getenv("OURS_SERIAL") != nullptr;
@@ -427,6 +428,120 @@ struct Engine {
     VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
     steps(1);
   }
+
+  // ---- Prefill (Step 3): the prompt in micro-batches of up to UB tokens, int8 GEMMs ----
+  static constexpr uint32_t UB = 512, LOGROWS = 64;
+  uint32_t gtm = getenv("OURS_GTILE") ? getenv("OURS_GTILE")[0] - '0' : 4, gtn = getenv("OURS_GTILE") ? getenv("OURS_GTILE")[2] - '0' : 4;  // GEMM micro-tile, e.g. 4x8  // LOGROWS: rows per all-logits slice (check / kld)
+  Buf pf{}, pfl{}; uint64_t PX = 0, PQ8, PD8, PS8, PQ, PK, PV, PATT, PG, PU, PLOG;
+  VkCommandPool ppool = VK_NULL_HANDLE; VkCommandBuffer pcb;
+  static const char* ty(uint32_t type) { return type == GGML_Q6_K ? "q6k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k"; }
+  void pf_init() {
+    if (PX) return;
+    uint32_t Kmax = std::max({D, F, NH * HD});
+    size_t n = 0; auto sz = [&](size_t b) { size_t o = n; n += (b + 255) / 256 * 256; return o; };
+    size_t oX = sz((size_t)UB * D * 4), oQ8 = sz((size_t)UB * Kmax), oD8 = sz((size_t)UB * Kmax / 8), oS8 = sz((size_t)UB * Kmax / 8),
+           oQ = sz((size_t)UB * NH * HD * 4), oK = sz((size_t)UB * NKV * HD * 4), oV = sz((size_t)UB * NKV * HD * 4), oA = sz((size_t)UB * NH * HD * 4),
+           oG = sz((size_t)UB * F * 4), oU = sz((size_t)UB * F * 4), oL = sz((size_t)LOGROWS * NV * 4);
+    pf = alloc(n, DEV); uint64_t b = pf.addr;
+    PX = b + oX; PQ8 = b + oQ8; PD8 = b + oD8; PS8 = b + oS8; PQ = b + oQ; PK = b + oK; PV = b + oV; PATT = b + oA; PG = b + oG; PU = b + oU; PLOG = b + oL;
+    VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VK(vkCreateCommandPool(dev, &ci, nullptr, &ppool));
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, ppool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VK(vkAllocateCommandBuffers(dev, &ai, &pcb));
+    auto gp = [&](const Mat& m) { for (int add = 0; add < 2; add++) { std::string k = gk(m, add); if (!P.count(k)) P[k] = pipe(std::string("gemm_") + ty(m.type) + "_" + std::to_string(gtm) + "x" + std::to_string(gtn), {m.K, (uint32_t)add}); } };
+    for (auto& y : L) { gp(y.q); gp(y.k); gp(y.v); gp(y.o); gp(y.gate); gp(y.up); gp(y.down); }
+    gp(head);
+    for (uint32_t K : {D, NH * HD, F}) for (uint32_t mode = 0; mode < 3; mode++) P[qk(K, mode)] = pipe("quant_rows", {K, mode});
+    P["attn_prefill"] = pipe("attn_prefill", {NH / NKV});
+    fprintf(stderr, "prefill buffers %.1f MiB\n", n / 1048576.0);
+  }
+  static std::string gk(const Mat& m, bool add) { return std::string("gemm_") + ty(m.type) + std::to_string(m.K) + (add ? "a" : "w"); }
+  static std::string qk(uint32_t K, uint32_t mode) { return "quant" + std::to_string(K) + "_" + std::to_string(mode); }
+  void quant(uint32_t K, uint32_t mode, uint64_t in, uint64_t b, uint32_t T) {
+    PC p{}; p.a[0] = in; p.a[1] = b; p.a[2] = PQ8; p.a[3] = PD8; p.a[4] = PS8; p.f0 = eps; dispatch(qk(K, mode), T, p);
+  }
+  void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo) {
+    PC p{}; p.a[0] = m.a0; p.a[1] = m.a1; p.a[2] = m.a2; p.a[3] = PQ8; p.a[4] = PD8; p.a[5] = PS8; p.a[6] = out; p.u0 = m.rows; p.u1 = T; p.u2 = ldo;
+    dispatch(gk(m, add), (m.rows + 16 * gtm - 1) / (16 * gtm), p, (T + 16 * gtn - 1) / (16 * gtn));
+  }
+  void set_state(const uint32_t* w, uint32_t word, uint32_t n) {  // GPU-side update of state words (see feed())
+    VkMemoryBarrier wb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &wb, 0, nullptr, 0, nullptr);
+    vkCmdUpdateBuffer(cb, host.b, state_a - host.addr + word * 4, n * 4, w);
+    VkMemoryBarrier rb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &rb2, 0, nullptr, 0, nullptr);
+  }
+  // Records into the prefill command buffer (dispatch/barrier/mv write to `cb`, so swap it in), submits, waits.
+  template <class F> void pf_run(F body) {
+    VK(vkResetCommandBuffer(pcb, 0));
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK(vkBeginCommandBuffer(pcb, &bi));
+    std::swap(cb, pcb); VkQueryPool q0 = qp; qp = VK_NULL_HANDLE; std::string c0 = cur; std::vector<std::string> st0; std::swap(st0, stage);
+    if (getenv("OURS_PFPROF")) {  // per-stage timestamps, summed by kernel into pfprof
+      if (!pfqp) { VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 2048; VK(vkCreateQueryPool(dev, &qi, nullptr, &pfqp)); }
+      qp = pfqp; cur.clear(); vkCmdResetQueryPool(cb, qp, 0, 2048); vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 0);
+    }
+    barrier(); body(); barrier();
+    VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
+    bool prof = qp != VK_NULL_HANDLE; std::vector<std::string> st = stage;
+    std::swap(cb, pcb); qp = q0; cur = c0; std::swap(st0, stage);
+    VK(vkEndCommandBuffer(pcb));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &pcb;
+    VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
+    if (prof) {
+      std::vector<uint64_t> ts(st.size() + 1); VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(phys, &pr);
+      VK(vkGetQueryPoolResults(dev, pfqp, 0, ts.size(), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT));
+      for (size_t i = 0; i < st.size(); i++) pfprof[st[i]] += (ts[i + 1] - ts[i]) * pr.limits.timestampPeriod / 1e6;  // ms
+    }
+  }
+  VkQueryPool pfqp = VK_NULL_HANDLE; std::map<std::string, double> pfprof;
+  // Prefill tokens at positions p0.. (one micro-batch, T <= UB). last: then LM head + argmax on the last row, so decode
+  // steps() continue from position p0 + T exactly as after feed().
+  void prefill_ub(const int32_t* toks, uint32_t T, uint32_t p0, bool last) {
+    pf_run([&] {
+      set_state(&p0, 1, 1); set_state((const uint32_t*)toks, 2 + p0, T);
+      PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; dispatch("embed", T, e); barrier();
+      const uint64_t kvl = (uint64_t)NKV * maxctx * HD * 2;
+      for (uint32_t l = 0; l < NL; l++) {
+        const Layer& y = L[l];
+        quant(D, 1, PX, y.attn_norm, T); barrier();
+        gemm(y.q, false, T, PQ, NH * HD); gemm(y.k, false, T, PK, NKV * HD); gemm(y.v, false, T, PV, NKV * HD); barrier();
+        PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * l) * kvl; r.a[6] = kv.addr + (2 * l + 1) * kvl;
+        r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
+        dispatch("qk_rope", NH + 2 * NKV, r, T); barrier();
+        PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = T;
+        dispatch("attn_prefill", NKV, a, (T + 3) / 4); barrier();
+        quant(NH * HD, 0, PATT, 0, T); barrier();
+        gemm(y.o, true, T, PX, D); barrier();
+        quant(D, 1, PX, y.ffn_norm, T); barrier();
+        gemm(y.gate, false, T, PG, F); gemm(y.up, false, T, PU, F); barrier();
+        quant(F, 2, PG, PU, T); barrier();
+        gemm(y.down, true, T, PX, D); barrier();
+      }
+      if (last) {
+        uint32_t pl = p0 + T - 1; set_state(&pl, 1, 1);  // argmax records the next token at p0 + T and advances pos
+        mv(head, 0, PX + (uint64_t)(T - 1) * D * 4, out_norm, logits_a); barrier();
+        PC am{}; am.a[0] = logits_a; am.u0 = NV; dispatch("argmax", 1, am); barrier();
+      }
+    });
+  }
+  void prefill(const int32_t* toks, uint32_t n, uint32_t p0, bool last = true) {
+    pf_init();
+    for (uint32_t c = 0; c < n; c += UB) prefill_ub(toks + c, std::min(UB, n - c), p0 + c, last && c + UB >= n);
+  }
+  // Logits of rows r0 .. r0+n-1 (n <= LOGROWS) of the last micro-batch, into cached RAM: returns [n][NV].
+  const float* pf_logits(uint32_t r0, uint32_t n) {
+    if (!pfl.size) pfl = alloc((size_t)LOGROWS * NV * 4, SYS);
+    pf_run([&] {
+      quant(D, 1, PX + (uint64_t)r0 * D * 4, out_norm, n); barrier();
+      gemm(head, false, n, PLOG, NV);
+      VkMemoryBarrier cb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cb2, 0, nullptr, 0, nullptr);
+      VkBufferCopy bc{PLOG - pf.addr, 0, (VkDeviceSize)n * NV * 4}; vkCmdCopyBuffer(cb, pf.b, pfl.b, 1, &bc);
+    });
+    return (const float*)pfl.map;
+  }
 };
 
 static void init_vulkan() {
@@ -470,15 +585,21 @@ int main(int argc, char** argv) {
     std::vector<int32_t> toks(n); fread(toks.data(), 4, n, f);
     std::vector<float> ref((size_t)n * nv); fread(ref.data(), 4, ref.size(), f); fclose(f);
     int top1 = 0; double kl_sum = 0, kl_max = 0, maxdiff = 0;
+    // OURS_PREFILL=k: positions 0..k-1 go through the batched prefill (all their logits), the rest through decode steps
+    int npf = getenv("OURS_PREFILL") ? std::min({n, atoi(getenv("OURS_PREFILL")), (int)Engine::UB}) : 0;
+    if (npf > 0) e.prefill(toks.data(), npf, 0, false);
+    const float* slice = nullptr;
     for (int i = 0; i < n; i++) {
-      e.feed(toks[i], i);
-      const float* r = &ref[(size_t)i * nv]; const float* o = e.rb_logits;
+      const float* o;
+      if (i < npf) { if (i % Engine::LOGROWS == 0) slice = e.pf_logits(i, std::min((int)Engine::LOGROWS, npf - i)); o = slice + (size_t)(i % Engine::LOGROWS) * NV; }
+      else { e.feed(toks[i], i); o = e.rb_logits; }
+      const float* r = &ref[(size_t)i * nv];
       int ar = 0, ao = 0; double mr = -1e30, mo = -1e30;
       for (int v = 0; v < nv; v++) { if (r[v] > r[ar]) ar = v; if (o[v] > o[ao]) ao = v; mr = std::max(mr, (double)r[v]); mo = std::max(mo, (double)o[v]); maxdiff = std::max(maxdiff, (double)fabs(r[v] - o[v])); }
       double zr = 0, zo = 0; for (int v = 0; v < nv; v++) { zr += exp(r[v] - mr); zo += exp(o[v] - mo); }
       double kl = 0; for (int v = 0; v < nv; v++) { double lpr = r[v] - mr - log(zr), lpo = o[v] - mo - log(zo); kl += exp(lpr) * (lpr - lpo); }
       kl_sum += kl; kl_max = std::max(kl_max, kl); top1 += ar == ao;
-      if ((int)e.state[0] != ao) fprintf(stderr, "pos %d: GPU argmax %u != CPU argmax %d\n", i, e.state[0], ao);
+      if (i >= npf && (int)e.state[0] != ao) fprintf(stderr, "pos %d: GPU argmax %u != CPU argmax %d\n", i, e.state[0], ao);
       if (i < 3 || ar != ao) fprintf(stderr, "pos %d: ref top %d (%.3f) ours %d (%.3f) KL %.5f\n", i, ar, r[ar], ao, o[ao], kl);
     }
     printf("{\"positions\": %d, \"top1_agree\": %.4f, \"mean_kl\": %.6f, \"max_kl\": %.6f, \"max_abs_logit_diff\": %.4f}\n", n, (double)top1 / n, kl_sum / n, kl_max, maxdiff);
@@ -504,14 +625,18 @@ int main(int argc, char** argv) {
     for (int c = c0; c < n_chunk; c++) {
       if (fread(base.data(), 2, base.size(), f) != base.size()) die("short log-prob read");
       const int32_t* t = &toks[(size_t)c * n_ctx];
+      bool pfm = getenv("OURS_PREFILL") && n_ctx - 1 <= Engine::UB;  // whole chunk through the batched prefill
+      if (pfm) { std::vector<int32_t> ct(t, t + n_ctx - 1); if (bos >= 0) ct[0] = bos; e.prefill(ct.data(), n_ctx - 1, 0, false); }
+      const float* slice = nullptr;
       for (int i = 0; i < (int)n_ctx - 1; i++) {
-        e.feed(i == 0 && bos >= 0 ? bos : t[i], i);
+        if (!pfm) e.feed(i == 0 && bos >= 0 ? bos : t[i], i);
         if (getenv("OURS_DEBUG")) {
           bool bad = false; for (uint32_t v = 0; v < NV && !bad; v++) bad = !std::isfinite(e.rb_logits[v]);
           if (bad) { fprintf(stderr, "chunk %d pos %d token %d: non-finite logits\n", c, i, t[i]); exit(2); }
         }
         if (i < first) continue;
-        const float* lo = e.rb_logits;
+        if (pfm && (i == first || (i - first) % Engine::LOGROWS == 0)) slice = e.pf_logits(i, std::min((int)Engine::LOGROWS, (int)n_ctx - 1 - i));
+        const float* lo = pfm ? slice + (size_t)((i - first) % Engine::LOGROWS) * NV : e.rb_logits;
         const uint16_t* b = &base[(size_t)(i - first) * nv];
         float scale, minlp; memcpy(&scale, b, 4); memcpy(&minlp, b + 2, 4); b += 4;
         int tok = t[i + 1], imax = 0; float mx = lo[0];
@@ -593,6 +718,15 @@ int main(int argc, char** argv) {
     }
     for (auto& [k, v] : sum) printf("%-40s %8.1f us  %5.1f%%\n", k.c_str(), v, 100 * v / tot);
     printf("total %.2f ms\n", tot / 1e3);
+  } else if (cmd == "pp") {  // ours pp <model> <n_prompt> [reps]: prompt processing speed (batched prefill from position 0)
+    uint32_t np = atoi(argv[3]), reps = argc > 4 ? atoi(argv[4]) : 3; if (np > e.maxctx) die("n_prompt > max ctx");
+    std::vector<int32_t> toks(np); for (uint32_t i = 0; i < np; i++) toks[i] = (i * 7919u + 13u) % (NV - 1000);
+    e.prefill(toks.data(), np, 0);  // warm-up
+    std::vector<double> ts;
+    for (uint32_t r = 0; r < reps; r++) { double t = now(); e.prefill(toks.data(), np, 0); ts.push_back(now() - t); }
+    std::sort(ts.begin(), ts.end()); double dt = ts[ts.size() / 2];
+    printf("{\"n_prompt\": %u, \"seconds\": %.4f, \"tok_s\": %.2f, \"next_token\": %u}\n", np, dt, np / dt, e.state[0]);
+    if (!e.pfprof.empty()) { double tot = 0; for (auto& [k, v] : e.pfprof) tot += v; for (auto& [k, v] : e.pfprof) fprintf(stderr, "%-40s %9.2f ms  %5.1f%%\n", k.c_str(), v / (reps + 1), 100 * v / tot); }
   } else if (cmd == "bench") {
     uint32_t np = atoi(argv[3]), ng = atoi(argv[4]);
     for (uint32_t i = 0; i < np; i++) e.feed(1000 + i, i);  // v1 prefill = decode steps
