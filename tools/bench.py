@@ -87,9 +87,11 @@ def run_llamacpp(model, workload, extra):
 
 def run_ours(model, workload, extra):
     kind, n = workload[:2], int(workload[2:])
-    if kind != "tg": raise SystemExit("ours v1: only tg workloads (fast prefill is Step 3)")
     t0 = time.time()
-    p = subprocess.run([str(ROOT / "build/native/engines/ours/ours"), "bench", model, "1", str(n), *extra], capture_output=True, text=True)
+    # pp: batched prefill of n tokens from position 0 (one warm-up run inside, then one timed run), like llama-bench -p n
+    args = ["pp", model, str(n), "1"] if kind == "pp" else ["bench", model, "1", str(n)]
+    env = dict(os.environ, OURS_CTX=str(max(4096, n + 64)))
+    p = subprocess.run([str(ROOT / "build/native/engines/ours/ours"), *args, *extra], capture_output=True, text=True, env=env)
     if p.returncode != 0: raise RuntimeError(f"ours failed: {p.stderr[-2000:]}")
     r = json.loads(p.stdout.strip().splitlines()[-1])
     commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()

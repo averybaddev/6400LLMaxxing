@@ -433,7 +433,7 @@ struct Engine {
   static constexpr uint32_t UB = 512, LOGROWS = 64;
   uint32_t gtm = getenv("OURS_GTILE") ? getenv("OURS_GTILE")[0] - '0' : 4, gtn = getenv("OURS_GTILE") ? getenv("OURS_GTILE")[2] - '0' : 4;  // GEMM micro-tile, e.g. 4x8  // LOGROWS: rows per all-logits slice (check / kld)
   Buf pf{}, pfl{}; uint64_t PX = 0, PQ8, PD8, PS8, PQ, PK, PV, PATT, PG, PU, PLOG;
-  VkCommandPool ppool = VK_NULL_HANDLE; VkCommandBuffer pcb;
+  VkCommandPool ppool = VK_NULL_HANDLE; VkCommandBuffer pcb; std::vector<VkCommandBuffer> pcbs; uint32_t pci = 0;
   static const char* ty(uint32_t type) { return type == GGML_Q6_K ? "q6k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k"; }
   void pf_init() {
     if (PX) return;
@@ -446,13 +446,14 @@ struct Engine {
     PX = b + oX; PQ8 = b + oQ8; PD8 = b + oD8; PS8 = b + oS8; PQ = b + oQ; PK = b + oK; PV = b + oV; PATT = b + oA; PG = b + oG; PU = b + oU; PLOG = b + oL;
     VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     VK(vkCreateCommandPool(dev, &ci, nullptr, &ppool));
-    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, ppool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    VK(vkAllocateCommandBuffers(dev, &ai, &pcb));
+    pcbs.resize(96);  // one submission per layer: the kernel resets the GPU when a single job runs longer than ~2 s
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, ppool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, (uint32_t)pcbs.size()};
+    VK(vkAllocateCommandBuffers(dev, &ai, pcbs.data()));
     auto gp = [&](const Mat& m) { for (int add = 0; add < 2; add++) { std::string k = gk(m, add); if (!P.count(k)) P[k] = pipe(std::string("gemm_") + ty(m.type) + "_" + std::to_string(gtm) + "x" + std::to_string(gtn), {m.K, (uint32_t)add}); } };
     for (auto& y : L) { gp(y.q); gp(y.k); gp(y.v); gp(y.o); gp(y.gate); gp(y.up); gp(y.down); }
     gp(head);
     for (uint32_t K : {D, NH * HD, F}) for (uint32_t mode = 0; mode < 3; mode++) P[qk(K, mode)] = pipe("quant_rows", {K, mode});
-    P["attn_prefill"] = pipe("attn_prefill", {NH / NKV});
+    P["attn_prefill"] = pipe("attn_prefill", {NH / NKV, getenv("OURS_ATT32") ? 0u : 1u});  // OURS_ATT32: fp32-only attention
     fprintf(stderr, "prefill buffers %.1f MiB\n", n / 1048576.0);
   }
   static std::string gk(const Mat& m, bool add) { return std::string("gemm_") + ty(m.type) + std::to_string(m.K) + (add ? "a" : "w"); }
@@ -471,8 +472,11 @@ struct Engine {
     VkMemoryBarrier rb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &rb2, 0, nullptr, 0, nullptr);
   }
-  // Records into the prefill command buffer (dispatch/barrier/mv write to `cb`, so swap it in), submits, waits.
-  template <class F> void pf_run(F body) {
+  // Records into the next prefill command buffer (dispatch/barrier/mv write to `cb`, so swap it in) and submits it;
+  // wait: then waits for the queue (always when profiling). The barrier at the start orders it after earlier submissions.
+  template <class F> void pf_run(F body, bool wait = true) {
+    if (pci == pcbs.size()) { VK(vkQueueWaitIdle(queue)); pci = 0; }
+    pcb = pcbs[pci++];
     VK(vkResetCommandBuffer(pcb, 0));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK(vkBeginCommandBuffer(pcb, &bi));
@@ -488,7 +492,8 @@ struct Engine {
     std::swap(cb, pcb); qp = q0; cur = c0; std::swap(st0, stage);
     VK(vkEndCommandBuffer(pcb));
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &pcb;
-    VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
+    VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+    if (wait || prof) { VK(vkQueueWaitIdle(queue)); pci = 0; }
     if (prof) {
       std::vector<uint64_t> ts(st.size() + 1); VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(phys, &pr);
       VK(vkGetQueryPoolResults(dev, pfqp, 0, ts.size(), ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT));
@@ -502,33 +507,34 @@ struct Engine {
     pf_run([&] {
       set_state(&p0, 1, 1); set_state((const uint32_t*)toks, 2 + p0, T);
       PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; dispatch("embed", T, e); barrier();
-      const uint64_t kvl = (uint64_t)NKV * maxctx * HD * 2;
-      for (uint32_t l = 0; l < NL; l++) {
-        const Layer& y = L[l];
-        quant(D, 1, PX, y.attn_norm, T); barrier();
-        gemm(y.q, false, T, PQ, NH * HD); gemm(y.k, false, T, PK, NKV * HD); gemm(y.v, false, T, PV, NKV * HD); barrier();
-        PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * l) * kvl; r.a[6] = kv.addr + (2 * l + 1) * kvl;
-        r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
-        dispatch("qk_rope", NH + 2 * NKV, r, T); barrier();
-        PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = T;
-        dispatch("attn_prefill", NKV, a, (T + 3) / 4); barrier();
-        quant(NH * HD, 0, PATT, 0, T); barrier();
-        gemm(y.o, true, T, PX, D); barrier();
-        quant(D, 1, PX, y.ffn_norm, T); barrier();
-        gemm(y.gate, false, T, PG, F); gemm(y.up, false, T, PU, F); barrier();
-        quant(F, 2, PG, PU, T); barrier();
-        gemm(y.down, true, T, PX, D); barrier();
-      }
-      if (last) {
-        uint32_t pl = p0 + T - 1; set_state(&pl, 1, 1);  // argmax records the next token at p0 + T and advances pos
-        mv(head, 0, PX + (uint64_t)(T - 1) * D * 4, out_norm, logits_a); barrier();
-        PC am{}; am.a[0] = logits_a; am.u0 = NV; dispatch("argmax", 1, am); barrier();
-      }
-    });
+    }, false);
+    const uint64_t kvl = (uint64_t)NKV * maxctx * HD * 2;
+    for (uint32_t l = 0; l < NL; l++) pf_run([&] {
+      const Layer& y = L[l];
+      quant(D, 1, PX, y.attn_norm, T); barrier();
+      gemm(y.q, false, T, PQ, NH * HD); gemm(y.k, false, T, PK, NKV * HD); gemm(y.v, false, T, PV, NKV * HD); barrier();
+      PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * l) * kvl; r.a[6] = kv.addr + (2 * l + 1) * kvl;
+      r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
+      dispatch("qk_rope", NH + 2 * NKV, r, T); barrier();
+      PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = T;
+      dispatch("attn_prefill", NKV, a, (T + 3) / 4); barrier();
+      quant(NH * HD, 0, PATT, 0, T); barrier();
+      gemm(y.o, true, T, PX, D); barrier();
+      quant(D, 1, PX, y.ffn_norm, T); barrier();
+      gemm(y.gate, false, T, PG, F); gemm(y.up, false, T, PU, F); barrier();
+      quant(F, 2, PG, PU, T); barrier();
+      gemm(y.down, true, T, PX, D); barrier();
+    }, false);
+    if (last) pf_run([&] {
+      uint32_t pl = p0 + T - 1; set_state(&pl, 1, 1);  // argmax records the next token at p0 + T and advances pos
+      mv(head, 0, PX + (uint64_t)(T - 1) * D * 4, out_norm, logits_a); barrier();
+      PC am{}; am.a[0] = logits_a; am.u0 = NV; dispatch("argmax", 1, am); barrier();
+    }, false);
   }
   void prefill(const int32_t* toks, uint32_t n, uint32_t p0, bool last = true) {
     pf_init();
     for (uint32_t c = 0; c < n; c += UB) prefill_ub(toks + c, std::min(UB, n - c), p0 + c, last && c + UB >= n);
+    VK(vkQueueWaitIdle(queue)); pci = 0;
   }
   // Logits of rows r0 .. r0+n-1 (n <= LOGROWS) of the last micro-batch, into cached RAM: returns [n][NV].
   const float* pf_logits(uint32_t r0, uint32_t n) {
@@ -576,7 +582,7 @@ int main(int argc, char** argv) {
   init_vulkan();
   Engine e; e.tuneDir = exe.substr(0, exe.rfind('/') + 1) + "../../../../models/tune";  // build/native/engines/ours -> repo
   if (const char* td = getenv("OURS_TUNE_DIR")) e.tuneDir = td;
-  double t0 = now(); e.load(argv[2], 4096); e.pipelines(); e.record(cmd == "profile", cmd == "check" || cmd == "kld" || cmd == "determinism");
+  double t0 = now(); e.load(argv[2], getenv("OURS_CTX") ? atoi(getenv("OURS_CTX")) : 4096); e.pipelines(); e.record(cmd == "profile", cmd == "check" || cmd == "kld" || cmd == "determinism");
   fprintf(stderr, "loaded in %.2f s\n", now() - t0);
 
   if (cmd == "check") {
@@ -586,12 +592,14 @@ int main(int argc, char** argv) {
     std::vector<float> ref((size_t)n * nv); fread(ref.data(), 4, ref.size(), f); fclose(f);
     int top1 = 0; double kl_sum = 0, kl_max = 0, maxdiff = 0;
     // OURS_PREFILL=k: positions 0..k-1 go through the batched prefill (all their logits), the rest through decode steps
-    int npf = getenv("OURS_PREFILL") ? std::min({n, atoi(getenv("OURS_PREFILL")), (int)Engine::UB}) : 0;
+    // (logits exist for the last micro-batch only: earlier prefill positions are not compared)
+    int npf = getenv("OURS_PREFILL") ? std::min(n, atoi(getenv("OURS_PREFILL"))) : 0, lb = npf > 0 ? (npf - 1) / Engine::UB * Engine::UB : 0, skipped = 0;
     if (npf > 0) e.prefill(toks.data(), npf, 0, false);
     const float* slice = nullptr;
     for (int i = 0; i < n; i++) {
       const float* o;
-      if (i < npf) { if (i % Engine::LOGROWS == 0) slice = e.pf_logits(i, std::min((int)Engine::LOGROWS, npf - i)); o = slice + (size_t)(i % Engine::LOGROWS) * NV; }
+      if (i < lb) { skipped++; continue; }
+      if (i < npf) { int r = i - lb; if (r % Engine::LOGROWS == 0) slice = e.pf_logits(r, std::min((int)Engine::LOGROWS, npf - i)); o = slice + (size_t)(r % Engine::LOGROWS) * NV; }
       else { e.feed(toks[i], i); o = e.rb_logits; }
       const float* r = &ref[(size_t)i * nv];
       int ar = 0, ao = 0; double mr = -1e30, mo = -1e30;
@@ -602,6 +610,7 @@ int main(int argc, char** argv) {
       if (i >= npf && (int)e.state[0] != ao) fprintf(stderr, "pos %d: GPU argmax %u != CPU argmax %d\n", i, e.state[0], ao);
       if (i < 3 || ar != ao) fprintf(stderr, "pos %d: ref top %d (%.3f) ours %d (%.3f) KL %.5f\n", i, ar, r[ar], ao, o[ao], kl);
     }
+    n -= skipped;
     printf("{\"positions\": %d, \"top1_agree\": %.4f, \"mean_kl\": %.6f, \"max_kl\": %.6f, \"max_abs_logit_diff\": %.4f}\n", n, (double)top1 / n, kl_sum / n, kl_max, maxdiff);
   } else if (cmd == "kld") {  // ours kld <model> <base.kld> [n_chunks] [bos_id]: llama.cpp --kl-divergence statistics, same positions
     FILE* f = fopen(argv[3], "rb"); if (!f) die("no .kld file");

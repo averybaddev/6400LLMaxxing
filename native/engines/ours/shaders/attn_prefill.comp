@@ -8,16 +8,21 @@
 // a0 = q [T][NH][128] f32 after RoPE, a1 = K cache, a2 = V cache (this layer), a5 = out [T][NH][128];
 // a7 = state ([1] = position of row 0); u0 = max ctx, u1 = NH, u2 = T.
 layout(constant_id = 0) const uint G = 4;
+layout(constant_id = 1) const bool H16 = true;  // packed fp16 for partial sums (32-dim score pieces, 64-key P.V pieces), fp32 across them
 layout(local_size_x = 64) in;
 const uint QB = 4, R = QB * G;  // queries per workgroup, rows
 shared vec4 qs[R][32];          // q rows, f32
+shared uvec4 qh[R][16];         // q rows as packed halves (H16)
 shared vec4 ps[R][16];          // this chunk's p per row, 64 keys
 void main() {
   uint kvh = gl_WorkGroupID.x, t0 = gl_WorkGroupID.y * QB, lane = gl_LocalInvocationID.x, NH = pc.u1, T = pc.u2;
   uint p0 = U32(pc.a7).v[1];
   for (uint i = lane; i < R * 32; i += 64) {
     uint r = i / 32, q = min(t0 + r / G, T - 1u), h = kvh * G + r % G;
-    qs[r][i % 32] = V4(pc.a0).v[(q * NH + h) * 32 + i % 32] * 0.08838834764831845;  // 1/sqrt(128) folded into q
+    vec4 qv = V4(pc.a0).v[(q * NH + h) * 32 + i % 32] * 0.08838834764831845;  // 1/sqrt(128) folded into q
+    qs[r][i % 32] = qv;
+    if ((i & 1u) == 0u) qh[r][(i % 32) / 2].xy = uvec2(packHalf2x16(qv.xy), packHalf2x16(qv.zw));
+    else qh[r][(i % 32) / 2].zw = uvec2(packHalf2x16(qv.xy), packHalf2x16(qv.zw));
   }
   barrier();
   U4 Kc = U4(pc.a1); U32 Vc = U32(pc.a2);
@@ -29,7 +34,20 @@ void main() {
     float s[R];
     for (uint r = 0; r < R; r++) s[r] = 0.0;
     uint kr = (kvh * pc.u0 + min(key, nk - 1u)) * 16;
-    for (uint sl = 0; sl < 4; sl++) {  // 32 dims at a time
+    if (H16) for (uint sl = 0; sl < 4; sl++) {  // 32 dims at a time
+      uvec4 kw[4];
+      for (uint u = 0; u < 4; u++) kw[u] = Kc.v[kr + 4 * sl + u];
+      for (uint r = 0; r < R; r++) {
+        f16vec2 acc = f16vec2(0.0);
+        for (uint u = 0; u < 4; u++) {
+          uvec4 qq = qh[r][4 * sl + u];
+          acc = fma(unpackFloat2x16(kw[u].x), unpackFloat2x16(qq.x), acc); acc = fma(unpackFloat2x16(kw[u].y), unpackFloat2x16(qq.y), acc);
+          acc = fma(unpackFloat2x16(kw[u].z), unpackFloat2x16(qq.z), acc); acc = fma(unpackFloat2x16(kw[u].w), unpackFloat2x16(qq.w), acc);
+        }
+        s[r] += float(acc.x) + float(acc.y);
+      }
+    }
+    else for (uint sl = 0; sl < 4; sl++) {  // 32 dims at a time
       vec4 k[8];
       for (uint u = 0; u < 4; u++) {
         uvec4 w = Kc.v[kr + 4 * sl + u];
@@ -47,7 +65,20 @@ void main() {
     }
     subgroupMemoryBarrierShared(); subgroupBarrier();
     uint cnt = min(64u, nk - c0);
-    for (uint k4 = 0; k4 < cnt; k4 += 4) {
+    if (H16) {
+      f16vec2 oh[R];
+      for (uint r = 0; r < R; r++) oh[r] = f16vec2(0.0);
+      for (uint k4 = 0; k4 < cnt; k4 += 4) {
+        f16vec2 v[4];
+        for (uint j = 0; j < 4; j++) v[j] = unpackFloat2x16(Vc.v[(kvh * pc.u0 + min(c0 + k4 + j, nk - 1u)) * 64 + lane]);
+        for (uint r = 0; r < R; r++) {
+          f16vec4 pp = f16vec4(ps[r][k4 / 4]);
+          oh[r] = fma(f16vec2(pp.x), v[0], oh[r]); oh[r] = fma(f16vec2(pp.y), v[1], oh[r]);
+          oh[r] = fma(f16vec2(pp.z), v[2], oh[r]); oh[r] = fma(f16vec2(pp.w), v[3], oh[r]);
+        }
+      }
+      for (uint r = 0; r < R; r++) o[r] += vec2(oh[r]);
+    } else for (uint k4 = 0; k4 < cnt; k4 += 4) {
       vec2 v[4];
       for (uint j = 0; j < 4; j++) v[j] = unpackHalf2x16(Vc.v[(kvh * pc.u0 + min(c0 + k4 + j, nk - 1u)) * 64 + lane]);
       for (uint r = 0; r < R; r++) { vec4 pp = ps[r][k4 / 4]; o[r] += pp.x * v[0] + pp.y * v[1] + pp.z * v[2] + pp.w * v[3]; }
