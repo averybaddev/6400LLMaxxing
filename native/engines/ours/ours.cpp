@@ -1,4 +1,4 @@
-// Our engine v1: llama-family decoders (qwen3, llama, mistral3) from Q4_K/Q6_K GGUFs, weights repacked losslessly,
+// Our engine v1: llama-family decoders (qwen3, llama, mistral3) from Q4_K/Q6_K/Q1_0/Q2_0 GGUFs, weights repacked losslessly,
 // on the RX 6400 only. Vulkan compute, decode path. Dimensions come from the GGUF; tuning per model in models/tune/.
 //   ours check <model.gguf> <ref_logits.bin>   compare logits with llama.cpp position by position
 //   ours bench <model.gguf> <n_prompt> <n_gen>  greedy decode speed (prompt fed token by token in v1)
@@ -24,7 +24,7 @@ static void die(const char* m) { fprintf(stderr, "%s\n", m); exit(1); }
 
 // ---- Model shape, filled from the GGUF at load ----
 static uint32_t D, F, NL, NH, NKV, HD, NV;
-constexpr uint32_t GGML_F32 = 0, GGML_Q4_K = 12, GGML_Q6_K = 14;
+constexpr uint32_t GGML_F32 = 0, GGML_Q4_K = 12, GGML_Q6_K = 14, GGML_Q1_0 = 41, GGML_Q2_0 = 42;
 
 // ---- Minimal GGUF reader ----
 struct Tensor { uint32_t type; std::vector<uint64_t> ne; uint64_t off; };
@@ -172,6 +172,18 @@ struct Engine {
         }
         memcpy(hostp(m.a1) + b * 16, s + 192, 16); memcpy(hostp(m.a2) + b * 2, s + 208, 2);
       }
+    } else if (t.type == GGML_Q1_0 || t.type == GGML_Q2_0) {  // block: d, then 16 B of bits (128 x 1 bit or 64 x 2 bits)
+      bool one = t.type == GGML_Q1_0; size_t nbl = (size_t)rows * (K / (one ? 128 : 64));
+      m.a0 = place(nbl * 16); m.a1 = place(nbl * 2);
+      if (weights.map) for (size_t b = 0; b < nbl; b++) {
+        const uint8_t* s = src + b * 18; uint8_t* q = hostp(m.a0) + b * 16;
+        memcpy(hostp(m.a1) + b * 2, s, 2);
+        if (one) memcpy(q, s + 2, 16);
+        else for (int w = 0; w < 4; w++) for (int i = 0; i < 4; i++) {  // byte i, pair k <- position 4k + i (was byte k, pair i)
+          uint8_t v = 0; for (int k = 0; k < 4; k++) v |= ((s[2 + 4 * w + k] >> (2 * i)) & 3) << (2 * k);
+          q[4 * w + i] = v;
+        }
+      }
     } else die(("unsupported type for " + n).c_str());
     return m;
   }
@@ -256,7 +268,7 @@ struct Engine {
   struct Cfg { uint32_t tpr, nr, wg, ks = 1, rb = 1; };
   std::map<std::string, Cfg> cfg;
   std::string tuneDir;
-  bool q8 = getenv("OURS_Q8") && atoi(getenv("OURS_Q8"));  // int8 input + dot4 matvec (experiment)
+  bool q8 = !getenv("OURS_Q8") || atoi(getenv("OURS_Q8"));  // int8 input + dot4 matvec (default); OURS_Q8=0: float input
   void apply_cfg(const std::string& s, const char* what) {  // "key=tpr,nr,wg[,ks[,rb]]" items separated by ';' or newlines
     std::string flat;  // drop '#' comment lines first, so comments may contain anything
     for (size_t p = 0; p < s.size();) {
@@ -278,27 +290,30 @@ struct Engine {
   void pipelines() {
     // matrix kinds this model actually uses; safe defaults (divide every row count we've met), then per-model tuning
     std::map<std::string, std::set<uint32_t>> rows;  // row counts per kind: a launch shape must divide all of them
-    auto use = [&](const Mat& m, int mode) { std::string k = key(m.type == GGML_Q6_K, m.K, mode); cfg[k] = m.type == GGML_Q6_K ? Cfg{8, 1, 256} : Cfg{16, 1, 256}; rows[k].insert(m.rows); };
+    auto use = [&](const Mat& m, int mode) { std::string k = key(m.type, m.K, mode); cfg[k] = m.type == GGML_Q6_K ? Cfg{8, 1, 256} : Cfg{16, 1, 256}; rows[k].insert(m.rows); };
     for (auto& y : L) { use(y.q, 0); use(y.k, 0); use(y.v, 0); use(y.o, 1); use(y.gate, 2); use(y.down, 1); }
     use(head, 0);
     if (getenv("OURS_LIST_KINDS")) {  // for tools/tune_matvec.py
       for (auto& [k, r] : rows) { printf("%s", k.c_str()); for (uint32_t x : r) printf(" %u", x); printf("\n"); }
       exit(0);
     }
-    std::string tf = tuneDir + "/" + name + ".cfg";
+    std::string tf = tuneDir + "/" + name + (q8 ? ".q8.cfg" : ".cfg");
     if (FILE* f = fopen(tf.c_str(), "r")) { std::string s; char buf[4096]; size_t n; while ((n = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n); fclose(f); apply_cfg(s, tf.c_str()); fprintf(stderr, "tuning: %s\n", tf.c_str()); }
     else fprintf(stderr, "tuning: none for %s (defaults)\n", name.c_str());
     if (const char* o = getenv("OURS_CFG")) apply_cfg(o, "OURS_CFG");
     for (auto& [k, c] : cfg) {
       int mode = k.back() - '0'; uint32_t K = std::stoul(k.substr(3, k.find('_') - 3));
       bool norm = mode != 1, dual = mode == 2, add = mode == 1;  // 0: norm in, 1: add out, 2: norm + dual silu
-      P[k] = pipe((k.substr(0, 3) == "q6k" ? "matvec_q6k_t" : "matvec_q4k_t") + std::to_string(c.tpr) + (q8 ? "_q8" : ""), {c.wg, K, 0, c.nr, norm, dual, add, c.ks, c.rb});
+      std::string ty = k.substr(0, 3);  // q4k, q6k: float or int8 input (q8); q10, q20: int8 input always
+      P[k] = pipe("matvec_" + ty + "_t" + std::to_string(c.tpr) + (q8 && ty[2] == 'k' ? "_q8" : ""), {c.wg, K, 0, c.nr, norm, dual, add, c.ks, c.rb});
       if (c.ks > 1 && (mode != 1 || K % (256 * c.ks))) die(("K split only for add-out kinds with whole blocks: " + k).c_str());
     }
-    P["embed"] = pipe("embed", {D, embd.type == GGML_Q6_K}); P["qk_rope"] = pipe("qk_rope", {}); P["add_partials"] = pipe("add_partials", {});
+    P["embed"] = pipe("embed", {D, embd.type == GGML_Q6_K ? 1u : embd.type == GGML_Q1_0 ? 2u : embd.type == GGML_Q2_0 ? 3u : 0u}); P["qk_rope"] = pipe("qk_rope", {}); P["add_partials"] = pipe("add_partials", {});
     P["attn_split"] = pipe("attn_split", {SPLITS, maxctx / SPLITS, NH / NKV}); P["attn_merge"] = pipe("attn_merge", {SPLITS}); P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
   }
-  static std::string key(bool q6, uint32_t K, int mode) { return std::string(q6 ? "q6k" : "q4k") + std::to_string(K) + "_" + std::to_string(mode); }
+  static std::string key(uint32_t type, uint32_t K, int mode) {
+    return std::string(type == GGML_Q6_K ? "q6k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k") + std::to_string(K) + "_" + std::to_string(mode);
+  }
 
   Buf dumpb{}; size_t dump_bytes = 0;  // debugging: after every stage, copy x..ffn activations here (see "determinism")
   void full_barrier() {
@@ -331,7 +346,7 @@ struct Engine {
     bool q6 = m.type == GGML_Q6_K; PC pc{};
     pc.a[0] = m.a0; pc.a[1] = m.a1; pc.a[2] = q6 ? m.a2 : (m2 ? m2->a0 : 0); pc.a[3] = m2 ? m2->a1 : 0;
     pc.a[4] = in; pc.a[5] = normw; pc.a[6] = out; pc.u0 = m.rows; pc.f0 = eps;
-    std::string k = key(q6, m.K, mode); const Cfg& c = cfg[k]; uint32_t per = c.wg / c.tpr * c.nr * c.rb;
+    std::string k = key(m.type, m.K, mode); const Cfg& c = cfg[k]; uint32_t per = c.wg / c.tpr * c.nr * c.rb;
     if (m.rows % per) die(("rows not divisible for " + k).c_str());
     if (c.ks > 1) {  // partial sums, then fold them into the residual
       pc.a[6] = partial; dispatch(k.c_str(), m.rows / per * c.ks, pc); barrier();

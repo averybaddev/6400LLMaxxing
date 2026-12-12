@@ -1,0 +1,51 @@
+{
+ "engine": "llamacpp-vulkan",
+ "tag": "llama-3.2-3b-i-llamacpp",
+ "model": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+ "model_sha256": null,
+ "workload": "tg128",
+ "rep": 0,
+ "extra_args": [
+  "-fa",
+  "1",
+  "-ub",
+  "512"
+ ],
+ "cooldown_s": 0.0,
+ "start_gpu": {
+  "t": 1797061438.5962493,
+  "power_w": 13.0,
+  "edge_c": 55.0,
+  "junction_c": 57.0,
+  "sclk_mhz": 4,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ },
+ "tok_s": 54.036765,
+ "seconds": 2.368757641,
+ "tokens": 128,
+ "process_wall_s": 4.09553861618042,
+ "engine_info": {
+  "build_commit": "cc063c9",
+  "build_number": 1,
+  "backends": "Vulkan",
+  "n_batch": 2048,
+  "n_ubatch": 512,
+  "type_k": "f16",
+  "type_v": "f16",
+  "flash_attn": 1,
+  "model_type": "llama 3B Q4_K - Medium",
+  "model_size": 2011539712
+ },
+ "telemetry": {
+  "power_w_mean": 39.0,
+  "sclk_mhz_mean": 2307.875,
+  "sclk_mhz_min": 2306,
+  "edge_c_max": 57.0,
+  "junction_c_max": 66.0,
+  "vram_used_mib_peak": 2075,
+  "n_busy_samples": 24
+ },
+ "energy_j_per_tok": 0.7217308438060642
+}

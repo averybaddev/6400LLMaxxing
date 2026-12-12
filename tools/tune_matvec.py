@@ -6,7 +6,7 @@ import itertools, os, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OURS = f"{ROOT}/build/native/engines/ours/ours"
 MODEL = sys.argv[1]
-NAME = os.path.basename(MODEL).rsplit(".", 1)[0]
+NAME = os.path.basename(MODEL).rsplit(".", 1)[0] + (".q8" if os.environ.get("OURS_Q8", "1") != "0" else "")  # int8 path has its own table
 env0 = dict(os.environ, OURS_TUNE_DIR="/nonexistent")  # tune from defaults, not from an older table
 kinds = {}
 for line in subprocess.run([OURS, "profile", MODEL, "16"], capture_output=True, text=True, env=dict(env0, OURS_LIST_KINDS="1")).stdout.splitlines():

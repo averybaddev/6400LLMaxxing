@@ -1,9 +1,9 @@
 #version 460
 #include "common.glsl"
 layout(constant_id = 0) const uint D = 2560;
-layout(constant_id = 1) const bool Q6 = true;  // token_embd type: Q6_K or Q4_K (repacked like the matvec kernels)
+layout(constant_id = 1) const uint T = 1;  // token_embd type: 0 Q4_K, 1 Q6_K, 2 Q1_0, 3 Q2_0 (repacked like the matvec kernels)
 layout(local_size_x = 256) in;
-// Dequantizes row `token` of token_embd into x. Q6_K: a0/a1/a2 = q/scales/d. Q4_K: a0/a1 = qs/headers. a3 = x.
+// Dequantizes row `token` of token_embd into x. Q6_K: a0/a1/a2 = q/scales/d. Q4_K: a0/a1 = qs/headers. Q1_0/Q2_0: a0/a1 = bits/d. a3 = x.
 uint byte_at(uvec4 h, uint k) { return (h[1 + (k >> 2)] >> (8 * (k & 3))) & 0xFFu; }
 vec2 scale_min(uvec4 h, uint s) {
   if (s < 4) return vec2(byte_at(h, s) & 63u, byte_at(h, s + 4) & 63u);
@@ -13,8 +13,10 @@ void main() {
   U4 Q = U4(pc.a0), S = U4(pc.a1); F16 Dd = F16(pc.a2); F32 X = F32(pc.a3);
   uint row = U32(pc.a7).v[0];
   for (uint e = gl_LocalInvocationID.x; e < D; e += 256) {
+    if (T == 2) { uint blk = row * (D / 128) + e / 128, y = e % 128; X.v[e] = float(F16(pc.a1).v[blk]) * (((Q.v[blk][y / 32] >> (y % 32)) & 1u) != 0u ? 1.0 : -1.0); continue; }
+    if (T == 3) { uint blk = row * (D / 64) + e / 64, y = e % 64, r = y % 16; X.v[e] = float(F16(pc.a1).v[blk]) * (float((Q.v[blk][y / 16] >> (8 * (r % 4) + 2 * (r / 4))) & 3u) - 1.0); continue; }
     uint b = e >> 8, y = e & 255, blk = row * (D / 256) + b;
-    if (Q6) {
+    if (T == 1) {
       uint n = y >> 7, rem = y & 127, g = rem >> 5, l = rem & 31, lh = l >> 4, t = l & 15;
       uint qi = (blk * 4 + 2 * n + lh) * 3;
       uint src = Q.v[qi + (g & 1)][t >> 2] >> (8 * (t & 3));

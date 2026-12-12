@@ -1,0 +1,12 @@
+qwen3guard-gen-llamacpp  tg128    n=5 median    43.02 tok/s [43.00-43.02]  38.5 W  0.896 J/tok  VRAM 2551 MiB
+qwen3guard-gen-llamacpp  tg512    n=5 median    42.49 tok/s [42.49-42.50]  39.7 W  0.934 J/tok  VRAM 2825 MiB
+qwen3guard-gen-ours      tg128    n=5 median    44.51 tok/s [44.50-44.52]  41.8 W  0.940 J/tok  VRAM 3221 MiB
+qwen3guard-gen-ours      tg512    n=5 median    43.92 tok/s [43.89-43.98]  42.3 W  0.963 J/tok  VRAM 3221 MiB
+shieldstral-1.-llamacpp  tg128    n=5 median    48.61 tok/s [48.61-48.62]  37.3 W  0.768 J/tok  VRAM 2195 MiB
+shieldstral-1.-llamacpp  tg512    n=5 median    48.14 tok/s [48.14-48.14]  38.8 W  0.806 J/tok  VRAM 2432 MiB
+shieldstral-1.-ours      tg128    n=5 median    52.51 tok/s [52.51-52.54]  41.4 W  0.788 J/tok  VRAM 2516 MiB
+shieldstral-1.-ours      tg512    n=5 median    51.99 tok/s [51.97-52.00]  42.1 W  0.809 J/tok  VRAM 2516 MiB
+shieldstral-1.-ours      tg128    n=5 median    52.51 tok/s [52.51-52.54]  41.4 W  0.788 J/tok  VRAM 2516 MiB
+shieldstral-1.-ours      tg512    n=5 median    51.99 tok/s [51.97-52.00]  42.1 W  0.809 J/tok  VRAM 2516 MiB
+shieldstral-1.-ours      tg128    n=5 median    52.51 tok/s [52.51-52.54]  41.4 W  0.788 J/tok  VRAM 2516 MiB
+shieldstral-1.-ours      tg512    n=5 median    51.99 tok/s [51.97-52.00]  42.1 W  0.809 J/tok  VRAM 2516 MiB

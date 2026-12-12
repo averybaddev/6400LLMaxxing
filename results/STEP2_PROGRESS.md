@@ -36,6 +36,32 @@ The llama.cpp baselines above were also taken undervolted, so both engines were 
 At stock voltage we run close to the 43 W cap, so we lost ~1.5% and llama.cpp lost nothing. That makes power efficiency (int8 + dot4) more valuable than it looked.
 v1d also undoes a 0.9 ms/token slowdown from the multi-model work: the per-stage barrier had widened to host+transfer source stages (0.7 ms), and the attention score loop is back to one clustered reduction per position.
 
+### Other models (0 mV, each with its own tuned launch table, session `step2-models`)
+Same harness, 5 reps, llama.cpp `cc063c9` FA on. Tok/s, median.
+
+| Model (Q4_K_M) | arch | llama.cpp tg128 / tg512 | ours tg128 / tg512 | gain |
+|---|---|---|---|---|
+| Qwen3-4B-Instruct-2507 | qwen3 | 43.01 / 42.47 | 44.38 / 43.83 | +3.2% |
+| Qwen3Guard-Gen-4B | qwen3 | 43.02 / 42.49 | 44.51 / 43.92 | +3.4% |
+| Llama-3.2-3B-Instruct | llama (llama3 RoPE, tied head) | 54.04 / 53.51 | 55.32 / 54.70 | +2.2–2.4% |
+| Shieldstral-1.0-3B | mistral3 (YaRN) | 48.61 / 48.14 | 52.51 / 51.99 | +8.0% |
+
+We win on all four. Our energy per token is 2–5% higher (we draw 41–42 W against the 43 W cap, llama.cpp 37–40 W).
+
+## v2: int8 activations + dot4 (default since 2026-12-12)
+Each matvec workgroup quantizes its input to int8 per 32 values (absmax/127, like llama.cpp's q8_1) in LDS; Q4_K nibbles and Q6_K 6-bit values meet it in `dotPacked4x8` (v_dot4_i32_i8). Own launch tables (`models/tune/<model>.q8.cfg`). `OURS_Q8=0` keeps the float path.
+
+Quality gate (Qwen3-4B, 100 chunks): PPL 10.879, mean KLD 0.02547 (llama.cpp 0.02553), same top-1 92.51% (llama.cpp 92.46%). Equal to llama.cpp; the float path is a little closer to F16 (0.0245). Deterministic (9/9 passes bit-identical).
+
+| Model (Q4_K_M, 0 mV) | llama.cpp tg128 / tg512 | ours v2 tg128 / tg512 | gain | J/token ours vs llama.cpp |
+|---|---|---|---|---|
+| Qwen3-4B-Instruct-2507 | 43.01 / 42.47 | **46.90 / 46.36** | +9.0 / +9.2% | 0.86–0.90 vs 0.90–0.93 |
+| Qwen3Guard-Gen-4B | 43.02 / 42.49 | **46.90 / 46.35** | +9.0 / +9.1% | |
+| Llama-3.2-3B-Instruct | 54.04 / 53.51 | **58.60 / 57.97** | +8.4 / +8.3% | |
+| Shieldstral-1.0-3B | 48.61 / 48.14 | **55.34 / 54.76** | +13.8 / +13.8% | |
+
+GPU time per token (Qwen3-4B, short context): 21.4–22.0 ms, vs 23.0 for the float path; ideal at 127 GB/s is 19.6 ms.
+
 ## Where the time goes (22.1 ms GPU per token at short context; ideal 19.6 ms)
 - Matvec stages run at 92–124 GB/s. The biggest single loss is FFN gate+up: 114 GB/s, ~0.9 ms per token.
 - Non-matrix stages (RoPE, 2-part attention, argmax, partial-sum folds) cost about 0.5 ms, mostly barrier time.

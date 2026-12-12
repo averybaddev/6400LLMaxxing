@@ -1,0 +1,38 @@
+{
+ "engine": "ours-vulkan",
+ "tag": "llama-3.2-3b-i-ours",
+ "model": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+ "model_sha256": null,
+ "workload": "tg512",
+ "rep": 2,
+ "extra_args": [],
+ "cooldown_s": 2.0,
+ "start_gpu": {
+  "t": 1797061591.6316748,
+  "power_w": 11.0,
+  "edge_c": 54.0,
+  "junction_c": 56.0,
+  "sclk_mhz": 0,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ },
+ "tok_s": 54.7,
+ "seconds": 9.3606,
+ "tokens": 512,
+ "process_wall_s": 11.315440654754639,
+ "engine_info": {
+  "build_commit": "5f0bda1",
+  "dirty": true
+ },
+ "telemetry": {
+  "power_w_mean": 41.89795918367347,
+  "sclk_mhz_mean": 2276.969387755102,
+  "sclk_mhz_min": 516,
+  "edge_c_max": 58.0,
+  "junction_c_max": 69.0,
+  "vram_used_mib_peak": 2427,
+  "n_busy_samples": 98
+ },
+ "energy_j_per_tok": 0.7659590344364436
+}

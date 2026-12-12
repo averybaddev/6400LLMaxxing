@@ -1,0 +1,76 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#include "common.glsl"
+// Q1_0 (QT 1: 128 weights per f16 scale, w = d * (bit ? 1 : -1)) and Q2_0 (QT 2: 64 per scale, w = d * (q - 1), q in 0..3)
+// matvec on int8 input with dot4. Same launch parameters and modes as matvec_q4k.
+layout(constant_id = 0) const uint WG = 256;
+layout(constant_id = 1) const uint K = 2560;
+#ifndef TPR
+#define TPR 16u
+#endif
+layout(constant_id = 3) const uint NR = 2;
+layout(constant_id = 4) const bool IN_NORM = false;
+layout(constant_id = 5) const bool DUAL = false;
+layout(constant_id = 6) const bool OUT_ADD = false;
+layout(constant_id = 8) const uint RB = 1;
+layout(constant_id = 7) const uint KS = 1;
+layout(local_size_x_id = 0) in;
+#define Q8
+#include "load_x.glsl"
+// a0 = bits [row][block] uvec4, a1 = f16 d [row][block]; a2/a3 second matrix; a4 = input, a5 = norm weight, a6 = output, u0 = rows.
+// Q2_0 bits are repacked so byte i, bit pair k of each uint holds position 4k + i of its 16 (one shift + mask = 4 consecutive weights).
+#if QT == 1
+const uint BS = 128;
+float blk(uvec4 q, float d, uint p) {  // p = first position of this block in the LDS slice
+  float t = 0.0;
+  for (uint c = 0; c < 4; c++) {  // uint c: positions p + 32c .. +31, one int8 scale block
+    int s1 = 0; uint x4 = (p + 32 * c) / 4;
+    for (uint n = 0; n < 8; n++) s1 = dotPacked4x8AccSatEXT(int(((q[c] >> (4 * n)) & 0xFu) * 0x00204081u & 0x01010101u), int(xq[x4 + n]), s1);
+    uint xb = (p + 32 * c) / 32;
+    t += 2.0 * xd[xb] * float(s1) - (xs16[2 * xb] + xs16[2 * xb + 1]);  // sum (2b - 1) x
+  }
+  return d * t;
+}
+#else
+const uint BS = 64;
+float blk(uvec4 q, float d, uint p) {
+  float t = 0.0;
+  for (uint c = 0; c < 4; c++) {  // uint c: positions p + 16c .. +15
+    int s = 0; uint x4 = (p + 16 * c) / 4;
+    for (uint k = 0; k < 4; k++) s = dotPacked4x8AccSatEXT(int((q[c] >> (2 * k)) & 0x03030303u), int(xq[x4 + k]), s);
+    uint pp = p + 16 * c;
+    t += xd[pp / 32] * float(s) - xs16[pp / 16];  // sum (q - 1) x
+  }
+  return d * t;
+}
+#endif
+
+void main() {
+  const uint slice = gl_WorkGroupID.x % KS, rb = gl_WorkGroupID.x / KS;
+  load_x(pc.a4, pc.a5, slice);
+  const uint NB = K / BS, CH = K / KS / BS, B0 = slice * CH;
+  uint tid = gl_LocalInvocationID.x, lane = tid % TPR;
+  for (uint rbi = 0; rbi < RB; rbi++) {
+    uint row0 = ((rb * RB + rbi) * (WG / TPR) + tid / TPR) * NR;
+    U4 Q = U4(pc.a0), Q2 = U4(pc.a2); F16 Dd = F16(pc.a1), D2 = F16(pc.a3);
+    float acc[NR], acc2[NR];
+    for (uint r = 0; r < NR; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
+    for (uint c = lane; c < CH; c += TPR) {
+      for (uint r = 0; r < NR; r++) {
+        uint b = (row0 + r) * NB + B0 + c;
+        acc[r] += blk(Q.v[b], float(Dd.v[b]), c * BS);
+        if (DUAL) acc2[r] += blk(Q2.v[b], float(D2.v[b]), c * BS);
+      }
+    }
+    F32 O = F32(pc.a6);
+    for (uint r = 0; r < NR; r++) {
+      float v = subgroupClusteredAdd(acc[r], TPR);
+      if (DUAL) v = v / (1.0 + exp(-v)) * subgroupClusteredAdd(acc2[r], TPR);
+      uint row = row0 + r;
+      if (lane == 0 && row < pc.u0) {
+        if (KS > 1) O.v[slice * pc.u0 + row] = v;
+        else O.v[row] = OUT_ADD ? O.v[row] + v : v;
+      }
+    }
+  }
+}

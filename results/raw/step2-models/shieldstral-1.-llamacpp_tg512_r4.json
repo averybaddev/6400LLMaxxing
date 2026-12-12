@@ -1,0 +1,51 @@
+{
+ "engine": "llamacpp-vulkan",
+ "tag": "shieldstral-1.-llamacpp",
+ "model": "Shieldstral-1.0-3B-Q4_K_M.gguf",
+ "model_sha256": null,
+ "workload": "tg512",
+ "rep": 4,
+ "extra_args": [
+  "-fa",
+  "1",
+  "-ub",
+  "512"
+ ],
+ "cooldown_s": 2.0,
+ "start_gpu": {
+  "t": 1797061325.724259,
+  "power_w": 11.0,
+  "edge_c": 53.0,
+  "junction_c": 54.0,
+  "sclk_mhz": 0,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ },
+ "tok_s": 48.139633,
+ "seconds": 10.63572705,
+ "tokens": 512,
+ "process_wall_s": 12.438720941543579,
+ "engine_info": {
+  "build_commit": "cc063c9",
+  "build_number": 1,
+  "backends": "Vulkan",
+  "n_batch": 2048,
+  "n_ubatch": 512,
+  "type_k": "f16",
+  "type_v": "f16",
+  "flash_attn": 1,
+  "model_type": "mistral3 3B Q4_K - Medium",
+  "model_size": 2138615808
+ },
+ "telemetry": {
+  "power_w_mean": 38.81132075471698,
+  "sclk_mhz_mean": 2225.3207547169814,
+  "sclk_mhz_min": 2088,
+  "edge_c_max": 57.0,
+  "junction_c_max": 66.0,
+  "vram_used_mib_peak": 2432,
+  "n_busy_samples": 106
+ },
+ "energy_j_per_tok": 0.8062238603837503
+}

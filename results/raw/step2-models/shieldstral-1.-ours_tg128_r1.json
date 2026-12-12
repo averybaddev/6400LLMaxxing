@@ -1,0 +1,38 @@
+{
+ "engine": "ours-vulkan",
+ "tag": "shieldstral-1.-ours",
+ "model": "Shieldstral-1.0-3B-Q4_K_M.gguf",
+ "model_sha256": null,
+ "workload": "tg128",
+ "rep": 1,
+ "extra_args": [],
+ "cooldown_s": 2.0,
+ "start_gpu": {
+  "t": 1797061344.8959312,
+  "power_w": 11.0,
+  "edge_c": 53.0,
+  "junction_c": 54.0,
+  "sclk_mhz": 0,
+  "mclk_mhz": 1000,
+  "busy_pct": 0,
+  "vram_used_mib": 59
+ },
+ "tok_s": 52.52,
+ "seconds": 2.4374,
+ "tokens": 128,
+ "process_wall_s": 4.478546619415283,
+ "engine_info": {
+  "build_commit": "5f0bda1",
+  "dirty": true
+ },
+ "telemetry": {
+  "power_w_mean": 41.42857142857143,
+  "sclk_mhz_mean": 2303.3928571428573,
+  "sclk_mhz_min": 2296,
+  "edge_c_max": 57.0,
+  "junction_c_max": 67.0,
+  "vram_used_mib_peak": 2516,
+  "n_busy_samples": 28
+ },
+ "energy_j_per_tok": 0.7888151452507888
+}

@@ -22,6 +22,28 @@
   "vram_peak_mib": 3013
  },
  {
+  "tag": "ours-v2q8",
+  "workload": "tg128",
+  "n": 5,
+  "median_tok_s": 46.9,
+  "min": 46.89,
+  "max": 46.92,
+  "power_w": 40.42424242424242,
+  "j_per_tok": 0.8619241455062351,
+  "vram_peak_mib": 3013
+ },
+ {
+  "tag": "ours-v2q8",
+  "workload": "tg512",
+  "n": 5,
+  "median_tok_s": 46.36,
+  "min": 46.34,
+  "max": 46.36,
+  "power_w": 41.6578947368421,
+  "j_per_tok": 0.898574088370192,
+  "vram_peak_mib": 3013
+ },
+ {
   "tag": "q4_k_m-fa1-0mv",
   "workload": "tg128",
   "n": 5,
