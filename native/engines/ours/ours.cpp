@@ -1441,10 +1441,11 @@ struct Generator {
     return e.hybrid && c < kvn ? 0 : c;  // the recurrent state only exists for the whole history: reuse it only if all of it matches
   }
   void forget() { h.clear(); kvn = 0; dpos = 0; }  // its pages were taken (server)
-  template <class Emit> Stats generate(const std::vector<int32_t>& prompt, uint32_t n, Emit emit, Sampler* sp = nullptr) {
+  // reuse false: the whole prompt is processed again (llama-server's cache_prompt false).
+  template <class Emit> Stats generate(const std::vector<int32_t>& prompt, uint32_t n, Emit emit, Sampler* sp = nullptr, bool reuse = true) {
     Stats st; uint32_t np = prompt.size();
     if (!np || np + n + Engine::VMAX > e.maxctx) die("prompt empty or longer than the context");
-    uint32_t c = cached(prompt);  // reuse the KV cache for the common prefix
+    uint32_t c = reuse ? cached(prompt) : 0;  // reuse the KV cache for the common prefix
     st.cached = c; h.assign(prompt.begin(), prompt.end()); kvn = c;
     // Qwen3.5: calibration's decode step would write the recurrent state, so it runs first, at position 0 (the prefill then starts over)
     if (spec && !cost[1] && e.hybrid) { S->excl(slot, [&] { calibrate(prompt[0], 0); }); c = 0; st.cached = 0; kvn = 0; }
