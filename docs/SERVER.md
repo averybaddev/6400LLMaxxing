@@ -28,7 +28,8 @@ Options also: `--reasoning-format deepseek|none` (default deepseek: a `<think>` 
 llama-server does).
 
 Endpoints: `GET /health`, `GET /v1/models`, `GET /props` (`total_slots`, `model_path`, `n_ctx`, sampling defaults, chat
-template), `POST /tokenize`, `POST /detokenize`, `POST /v1/chat/completions`, `POST /v1/completions` (llama-server's fields).
+template), `POST /tokenize`, `POST /detokenize`, `POST /v1/chat/completions`, `POST /v1/completions` (llama-server's fields), `POST /completion` (llama-server's own: prompt as a string or token ids,
+`n_predict`, `cache_prompt`, `ignore_eos`; its response shape and `timings`; the site's lane load test uses it).
 Chat requests also take `tools` / `tool_choice` / `parallel_tool_calls` (tool calls parsed as llama-server does),
 `chat_template_kwargs` (e.g. `enable_thinking`) and `reasoning_effort`.
 Request fields: `messages` / `prompt`, `max_tokens` (or `max_completion_tokens`), `temperature` (0 = greedy; > 0 sampled;
