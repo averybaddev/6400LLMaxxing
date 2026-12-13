@@ -2,7 +2,8 @@
 
 ```
 OURS_CTX=4096 build/native/engines/ours/ours-server serve <model.gguf> [--port 8090] [--host 127.0.0.1]
-              [--spec 1] [--draft Qwen3-0.6B-Q6_K.gguf] [--alias name]
+              [--spec 1] [--draft Qwen3-0.6B-Q6_K.gguf] [--alias name] [--parallel 1] [--kv-pool tokens]
+              [--temp 0.8 --top-p 0.95 --top-k 40 --min-p 0.05 --seed -1] [--reasoning-format deepseek|auto|none]
 ```
 
 - `--spec`: 0 plain decoding, 1 n-gram prompt lookup, 2 draft model, 3 both (each step uses whichever source the
@@ -11,20 +12,32 @@ OURS_CTX=4096 build/native/engines/ours/ours-server serve <model.gguf> [--port 8
   first has to catch up on the prompt; mode 3 pays off on long free-form answers. Speculation is exact: greedy output is what plain greedy
   decoding gives (up to float rounding near ties).
 - Context: `OURS_CTX` (default 4096). `OURS_KV8=1`: int8 KV cache (half the memory; needed for Qwen3-8B at 4096).
-- Binds 127.0.0.1 by default. One generation at a time; a new request reuses the KV cache for the prefix it shares with
-  the previous one (multi-turn chats only prefill the new turn), reported as `usage.prompt_tokens_details.cached_tokens`.
+- Binds 127.0.0.1 by default.
+- `--parallel N` (default 1, max 16): N generations at once (llama-server `-np N -kvu`). Each may use the whole context
+  (`OURS_CTX`); all share one KV pool of 256-token pages, `--kv-pool` tokens (default N x context, capped by free VRAM,
+  at least one full context). Their decode steps run as one batched pass (each weight read once for all of them):
+  Bonsai-8B 86 tok/s alone, 141 tok/s in total for 4 users, 152 for 5 (llama-server Vulkan: 31 / 51). Prompts are
+  processed in arrival order; while one is, the generating users keep about a third of the GPU (prompt pieces of 128
+  tokens). Speculative decoding runs only while a single generation is active. `--draft` needs `--parallel 1`;
+  Qwen3.5 always runs one at a time.
+- Prompt cache: a request goes to the idle slot holding the longest prefix of its prompt (multi-turn chats only prefill
+  the new turn), reported as `usage.prompt_tokens_details.cached_tokens`. Idle slots' caches give way (least recently
+  used first) when the pool runs short; a request that finds no room waits for a running one to end.
 
 Options also: `--reasoning-format deepseek|none` (default deepseek: a `<think>` block goes to `reasoning_content`, as
 llama-server does).
 
-Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`.
+Endpoints: `GET /health`, `GET /v1/models`, `GET /props` (`total_slots`, `model_path`, `n_ctx`, sampling defaults, chat
+template), `POST /tokenize`, `POST /detokenize`, `POST /v1/chat/completions`, `POST /v1/completions` (llama-server's fields).
+Chat requests also take `tools` / `tool_choice` / `parallel_tool_calls` (tool calls parsed as llama-server does),
+`chat_template_kwargs` (e.g. `enable_thinking`) and `reasoning_effort`.
 Request fields: `messages` / `prompt`, `max_tokens` (or `max_completion_tokens`), `temperature` (0 = greedy; > 0 sampled;
-both use speculative decoding, exact for sampling), `top_p`, `top_k`, `seed`, `stop` (string or list), `stream`,
+both use speculative decoding, exact for sampling), `top_p`, `top_k`, `min_p`, `seed` (defaults from the command line), `stop` (string or list), `stream`,
 `stream_options.include_usage`. Responses carry OpenAI `usage` plus llama.cpp-style `timings`
 (`prompt_ms`, `predicted_per_second`, `draft_n`, `draft_n_accepted`).
 
 Tokenizer and chat template come from libllama (vocabulary only; built from the baseline checkout in
-`native/engines/llamacpp`), so prompts tokenize exactly as in llama-server. Built-in templates only (chatml, llama3, ...).
+`native/engines/llamacpp`), so prompts tokenize exactly as in llama-server. The chat template is the model's own Jinja template, rendered by llama.cpp's common library as in llama-server.
 
 ```
 curl -s 127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' \

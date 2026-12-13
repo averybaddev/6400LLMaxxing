@@ -4,10 +4,13 @@
 //   ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--spec 0-3] [--draft D.gguf] [--alias name]
 //   (--spec default: 1 n-gram, or 3 n-gram + draft model when --draft is given)
 //   [--reasoning-format deepseek|none] (default deepseek: a <think> block goes to reasoning_content, as llama-server does)
+//   [--parallel N] (default 1) generations at once, each up to the context (OURS_CTX), sharing one KV pool: [--kv-pool tokens]
+//   (default N x context, capped by free VRAM). Their decode steps run as one batched pass; speculation only while one runs.
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions (stream or not).
 // Sampling as llama-server: request fields temperature / top_k / top_p / min_p / seed, defaults from the command line
 // (--temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.05, llama-server's own); temperature 0: greedy. Speculative decoding in both.
-// One generation at a time; consecutive requests reuse the KV cache for their common prefix.
+// A request goes to the idle slot holding the longest prefix of its prompt (prompt cache); idle slots' caches give way when
+// the pool runs short.
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 #include "llama.h"
@@ -130,6 +133,7 @@ static int serve(Engine& e, int argc, char** argv) {
     std::string k = argv[i], v = argv[i + 1];
     if (k == "--host") host = v; else if (k == "--port") port = atoi(v.c_str()); else if (k == "--spec") spec = atoi(v.c_str());
     else if (k == "--draft") draft = v; else if (k == "--alias") alias = v;
+    else if (k == "--parallel" || k == "--kv-pool") {}  // read at load (main)
     else if (k == "--temp" || k == "--temperature") d_temp = atof(v.c_str()); else if (k == "--top-p") d_top_p = atof(v.c_str());
     else if (k == "--top-k") d_top_k = atoi(v.c_str()); else if (k == "--min-p") d_min_p = atof(v.c_str()); else if (k == "--seed") d_seed = atoll(v.c_str());
     else if (k == "--reasoning-format") { rformat = v; if (v != "deepseek" && v != "none" && v != "auto") die("--reasoning-format: deepseek, auto or none"); }
@@ -137,12 +141,22 @@ static int serve(Engine& e, int argc, char** argv) {
   }
   if (spec < 0) spec = draft.empty() ? 1 : 3;  // default: n-gram drafts, plus the draft model when one is given
   if (spec >= 2 && draft.empty()) die("--spec 2/3 need --draft");
+  if (!draft.empty() && e.NSLOT > 1) die("--draft needs --parallel 1");
   Vocab vocab(argv[2]);
-  Generator G(e, spec, draft.empty() ? nullptr : draft.c_str());
-  G.lazy_draft = true;  // first token before the draft model's catch-up
+  Sched S(e);  // one generator per slot, sharing the GPU through S
+  std::vector<std::unique_ptr<Generator>> gens;
+  for (uint32_t i = 0; i < e.NSLOT; i++) { gens.emplace_back(new Generator(e, spec, draft.empty() ? nullptr : draft.c_str(), &S, i)); gens[i]->lazy_draft = true; }  // lazy: first token before the draft model's catch-up
+  Generator& G = *gens[0];
   spec = G.spec;  // the generator may turn speculation off (Qwen3.5)
-  if (spec) G.calibrate(0, 0, 1);  // pass costs measured now, not inside the first request (the KV cache is empty)
-  std::mutex mu;  // one generation at a time (one GPU, one KV cache)
+  if (spec) {  // pass costs measured now, not inside the first request (on slot 0's pages, given back after)
+    if (!S.reserve(0, Engine::VMAX + 1)) die("KV pool too small");
+    G.calibrate(0, 0, 1); e.release(0, 0);
+    for (auto& g : gens) { std::copy(G.cost, G.cost + Engine::VMAX + 1, g->cost); std::copy(G.alpha, G.alpha + 8, g->alpha); g->dcost = G.dcost; }
+  }
+  for (uint32_t T = 2; T <= e.NSLOT; T++) e.verify_cb(T, true);  // multi-slot passes recorded (and their pipelines built) now
+  S.drop = [&](uint32_t s) { gens[s]->forget(); };
+  S.cached = [&](uint32_t s, const std::vector<int32_t>& p) { return gens[s]->cached(p); };
+  S.start();
   httplib::Server srv;
   // SO_REUSEADDR (httplib only sets SO_REUSEPORT): start even while the port has TIME_WAIT connections from the last server
   srv.set_socket_options([](socket_t sock) {
@@ -200,7 +214,7 @@ static int serve(Engine& e, int argc, char** argv) {
   const std::string model_path = argv[2];
   srv.Get("/props", [&, model_path](const httplib::Request&, httplib::Response& res) {
     json j = {{"default_generation_settings", {{"n_ctx", e.maxctx}, {"params", {{"temperature", d_temp}, {"top_p", d_top_p}, {"top_k", d_top_k}, {"min_p", d_min_p}, {"seed", d_seed}}}}},
-              {"total_slots", 1}, {"model_alias", alias}, {"model_path", model_path},
+              {"total_slots", e.NSLOT}, {"model_alias", alias}, {"model_path", model_path},
               {"modalities", {{"vision", false}, {"video", false}, {"audio", false}}},
               {"chat_template", vocab.tmpl_source()}, {"build_info", "ours (5060Ti-Inferencemaxxing)"}, {"is_sleeping", false}};
     res.set_content(j.dump(), "application/json");
@@ -247,7 +261,7 @@ static int serve(Engine& e, int argc, char** argv) {
     // Runs the generation; out0(delta) gets OpenAI deltas as text becomes final (false = client gone); fin = the final
     // message (chat: content / reasoning_content / tool_calls parsed by the chat session, as llama-server does).
     // The stream provider runs after this handler returns: request state is copied, only server-lifetime objects are referenced.
-    auto run = [=, &mu, &G, &vocab](const std::function<bool(const json&)>& out0, json& fin, std::string& finish, Generator::Stats& st) {
+    auto run = [=, &S, &gens, &vocab](const std::function<bool(const json&)>& out0, json& fin, std::string& finish, Generator::Stats& st) {
       common_chat_msg prev; prev.role = "assistant"; std::string all; bool ok2 = true; std::vector<std::string> ids;  // tool call ids by index
       auto gen_id = [] {  // as llama-server: 32 random alphanumerics for a tool call the model gave no id
         static const char* a = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"; std::mt19937 g(std::random_device{}());
@@ -278,7 +292,6 @@ static int serve(Engine& e, int argc, char** argv) {
         if (!d.empty()) deltas(sess->feed(d));
         return ok2;
       };
-      std::lock_guard<std::mutex> lk(mu);
       common_chat_input pend; size_t hold = 0; for (auto& s2 : stops) hold = std::max(hold, s2.size() - 1);
       finish = "length"; bool alive = true;
       auto emit = [&](int32_t t) {
@@ -291,7 +304,9 @@ static int serve(Engine& e, int argc, char** argv) {
         return finish != "stop" && alive;
       };
       Sampler smp(temp, top_p, top_k_u, seed, min_p);
-      st = G.generate(prompt, maxt, emit, temp > 0 ? &smp : nullptr);
+      const uint32_t slot = S.acquire(prompt);
+      st = gens[slot]->generate(prompt, maxt, emit, temp > 0 ? &smp : nullptr);
+      S.release(slot);
       if (!sess) { if (alive && !pend.empty()) out(pend); fin = json{{"text", all}}; return; }
       common_chat_msg last = sess->finish(alive ? pend : common_chat_input());
       last.set_tool_call_ids(ids, gen_id);
@@ -344,7 +359,7 @@ static int serve(Engine& e, int argc, char** argv) {
   srv.Post("/v1/chat/completions", [&](const httplib::Request& q, httplib::Response& r) { handle(q, r, true); });
   srv.Post("/v1/completions", [&](const httplib::Request& q, httplib::Response& r) { handle(q, r, false); });
   srv.set_payload_max_length(8 << 20);
-  fprintf(stderr, "listening on http://%s:%d (model %s, spec %d, ctx %u)\n", host.c_str(), port, alias.c_str(), spec, e.maxctx);
+  fprintf(stderr, "listening on http://%s:%d (model %s, spec %d, ctx %u, %u slots)\n", host.c_str(), port, alias.c_str(), spec, e.maxctx, e.NSLOT);
   if (!srv.listen(host, port)) die("cannot listen");
   return 0;
 }

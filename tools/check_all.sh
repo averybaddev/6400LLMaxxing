@@ -23,3 +23,7 @@ check /mnt/ssd1tb/models/Qwen3-0.6B-unsloth/Qwen3-0.6B-Q6_K.gguf $R/ref_Qwen3-0.
 MODES=("" "OURS_KV8=1" "OURS_PREFILL=72" "OURS_PREFILL=40" "OURS_VERIFY=2" "OURS_VERIFY=4" "OURS_VERIFY=8" "OURS_KV8=1 OURS_VERIFY=4")
 check /mnt/ssd1tb/models/Qwen3.5-0.8B-unsloth/Qwen3.5-0.8B-Q4_K_M-requant.gguf $R/ref_Qwen3.5-0.8B-Q4_K_M-requant.bin
 check /mnt/ssd1tb/models/Bonsai-27B-GGUF/Bonsai-27B-Q1_0.gguf $R/ref_Bonsai-27B-Q1_0.bin OURS_CTX=2048
+# multi-slot passes (server --parallel): each slot's logits as when it runs alone, scattered KV pages
+for m in /mnt/ssd1tb/models/Bonsai-8B-GGUF/Bonsai-8B-Q1_0.gguf /mnt/ssd1tb/models/Llama-3.2-3B-Instruct/Llama-3.2-3B-Instruct-Q4_K_M.gguf; do
+  printf "%-38s %-26s " "$(basename $m .gguf)" "multitest KV8"; OURS_KV8=1 OURS_CTX=2048 $O multitest $m 2>/dev/null | head -1
+done

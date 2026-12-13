@@ -8,6 +8,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -108,7 +114,7 @@ struct PC { uint64_t a[9]; uint32_t u0, u1, u2, u3; float f0, f1; };  // matches
 static VkPipelineLayout playout;
 static std::string spvDir;
 
-static VkPipeline pipe(const std::string& name, std::vector<uint32_t> spec) {
+static VkPipeline pipe(const std::string& name, std::vector<uint32_t> spec, const std::vector<std::pair<uint32_t, uint32_t>>& ext = {}) {
   std::ifstream f(spvDir + "/" + name + ".spv", std::ios::binary);
   if (!f) die(("missing shader " + name).c_str());
   std::vector<char> code((std::istreambuf_iterator<char>(f)), {});
@@ -116,6 +122,7 @@ static VkPipeline pipe(const std::string& name, std::vector<uint32_t> spec) {
   VkShaderModule sm; VK(vkCreateShaderModule(dev, &si, nullptr, &sm));
   std::vector<VkSpecializationMapEntry> me;
   for (uint32_t i = 0; i < spec.size(); i++) me.push_back({i, 4 * i, 4});
+  for (auto& [id, v] : ext) { me.push_back({id, (uint32_t)(4 * spec.size()), 4}); spec.push_back(v); }
   VkSpecializationInfo spi{(uint32_t)me.size(), me.data(), spec.size() * 4, spec.data()};
   VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ss{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO}; ss.requiredSubgroupSize = 64;
   VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -155,7 +162,34 @@ struct Engine {
   size_t used = 0, sused = 0; bool sysp = false; Buf sysw{};  // sysp: place into sysw (cached system RAM) instead of VRAM
   // KV cache: f16, or (OURS_KV8=1) int8 with an f16 scale per 32 dims (shaders/kv.glsl). Bytes of K (or V) per layer:
   bool kv8 = getenv("OURS_KV8") && atoi(getenv("OURS_KV8"));
-  uint64_t kvbytes() const { return (uint64_t)NKV * maxctx * (kv8 ? HD + HD / 16 : HD * 2); }
+  uint64_t kvbytes() const { return (uint64_t)NKV * NCELL * (kv8 ? HD + HD / 16 : HD * 2); }
+  // Slots (server): NSLOT sequences share a pool of NPAGES KV pages of PAGE positions; a slot's page table maps its positions
+  // to pool cells (shaders: cell()), pages taken as it grows. One slot (the tools) owns the whole pool, pages in order.
+  static constexpr uint32_t PGB = 8, PAGE = 1u << PGB;
+  uint32_t NSLOT = 1, NPMAX = 0, NPAGES = 0, NCELL = 0, XO = 0, cur_slot = 0, pool_req = 0;  // pool_req: pool tokens (0: every slot full size, capped by free VRAM)
+  std::vector<std::vector<uint32_t>> spg; std::vector<uint32_t> freep; std::vector<bool> ptdirty;
+  bool reserve(uint32_t s, uint32_t npos) {  // slot s gets pages for positions < npos; false: context or pool exhausted
+    uint32_t need = (npos + PAGE - 1) / PAGE; if (need > NPMAX) return false;
+    while (spg[s].size() < need) { if (freep.empty()) return false; spg[s].push_back(freep.back()); freep.pop_back(); ptdirty[s] = true; }
+    return true;
+  }
+  void release(uint32_t s, uint32_t npos) {  // slot s keeps the pages of positions < npos only
+    while (spg[s].size() > (npos + PAGE - 1) / PAGE) { freep.push_back(spg[s].back()); spg[s].pop_back(); }
+  }
+  uint32_t free_pages() const { return freep.size(); }
+  std::vector<std::pair<uint32_t, uint32_t>> pgc(bool multi = false) const { return {{20, XO}, {21, NPMAX}, {22, PGB}, {23, multi}}; }
+  void put_slot(VkCommandBuffer c, bool fence = true) {  // the current slot and changed page tables, written through the GPU (see feed())
+    VkMemoryBarrier wb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+    if (fence) vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &wb, 0, nullptr, 0, nullptr);
+    size_t so = state_a - host.addr;
+    vkCmdUpdateBuffer(c, host.b, so + XO * 4, 4, &cur_slot);
+    for (uint32_t s = 0; s < NSLOT; s++) if (ptdirty[s]) {
+      std::vector<uint32_t> row(NPMAX, 0); std::copy(spg[s].begin(), spg[s].end(), row.begin());
+      vkCmdUpdateBuffer(c, host.b, so + (XO + 49 + s * NPMAX) * 4, NPMAX * 4, row.data()); ptdirty[s] = false;
+    }
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    if (fence) vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+  }
   uint64_t place(size_t n) {
     size_t& u = sysp ? sused : used; size_t o = u; u = (u + n + 255) / 256 * 256; return (sysp ? sysw.addr : weights.addr) + o;
   }
@@ -249,6 +283,7 @@ struct Engine {
     std::string arch = g.strs["general.architecture"];
     if (arch != "qwen3" && arch != "llama" && arch != "mistral3" && arch != "qwen35") die(("unsupported architecture " + arch).c_str());
     hybrid = arch == "qwen35";
+    if (hybrid && NSLOT > 1) { fprintf(stderr, "note: Qwen3.5 runs one sequence at a time (its recurrent state is not per slot yet)\n"); NSLOT = 1; }
     auto key = [&](const char* k) { return arch + "." + k; };
     NL = g.getn(key("block_count")); D = g.getn(key("embedding_length")); F = g.getn(key("feed_forward_length"));
     NH = g.getn(key("attention.head_count")); NKV = g.getn(key("attention.head_count_kv"));
@@ -304,6 +339,20 @@ struct Engine {
     weights.map = nullptr; weights.addr = 0; build();  // measure
     size_t total = used; weights = alloc(total, BAR); if (sused) sysw = alloc(sused, SYS); build();  // write
     munmap(g.map, g.size);
+    NPMAX = (maxctx + PAGE - 1) / PAGE; NPAGES = NSLOT * NPMAX;
+    const uint64_t pgbytes = (uint64_t)2 * NATT * NKV * PAGE * (kv8 ? HD + HD / 16 : HD * 2);
+    if (pool_req) NPAGES = std::min(NPAGES, std::max(NPMAX, (pool_req + PAGE - 1) / PAGE));
+    else if (NSLOT > 1) {  // what fits in free VRAM, leaving 320 MiB for the activation / prefill buffers
+      VkPhysicalDeviceMemoryBudgetPropertiesEXT bp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+      VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &bp};
+      vkGetPhysicalDeviceMemoryProperties2(phys, &mp2); uint64_t fr = 0;
+      for (uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; i++)
+        if (mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) fr = std::max(fr, bp.heapBudget[i] > bp.heapUsage[i] ? bp.heapBudget[i] - bp.heapUsage[i] : 0);
+      uint64_t fit = fr > (320ull << 20) ? (fr - (320ull << 20)) / pgbytes : 0;
+      if (fit < NPMAX) die("not enough free VRAM for one full context: lower OURS_CTX or --parallel");
+      NPAGES = std::min<uint64_t>(NPAGES, fit);
+    }
+    NCELL = NPAGES * PAGE;
     kv = alloc((size_t)2 * NATT * kvbytes(), DEV);
     if (hybrid) { ssm = alloc((size_t)NLIN * NVH * 128 * 128 * 4, DEV); convst = alloc((size_t)NLIN * CD * 3 * 4, DEV); }
     act = alloc(((size_t)4 * D + 3 * NH * HD + 2 * NKV * HD + F + VMAX * SPLITS * NH * (HD + 2) + 64 * D + 2 * CD + 2 * VD + 2 * NVH) * 4 + 24 * 256, BAR);
@@ -311,11 +360,17 @@ struct Engine {
     x = carve(D); q = carve(NH * HD * (hybrid ? 2 : 1)); k = carve(NKV * HD); v = carve(NKV * HD); att = carve(NH * HD); ffn = carve(F);
     if (hybrid) { lqkv = carve(CD); lconv = carve(CD); lz = carve(VD); lba = carve(2 * NVH); lout = carve(VD); }  // before opart: inside OURS_DUMP
     opart = carve(VMAX * SPLITS * NH * HD); mlpart = carve(VMAX * SPLITS * NH * 2); partial = carve(64 * D);  // K-split partial sums: [KS][NC][rows], KS * NC <= 64
-    host = alloc(NV * 4 + (maxctx + 8) * 4 + 64, BAR);
+    XO = maxctx + 8 + VMAX; host = alloc(NV * 4 + (size_t)(XO + 49 + NSLOT * NPMAX) * 4, BAR);
     logits_a = host.addr; logits = (float*)host.map; state_a = host.addr + NV * 4; state = (uint32_t*)(host.map + NV * 4);
     vout_a = state_a + (maxctx + 8) * 4; vout = state + maxctx + 8;  // verify: argmax per row
+    spg.assign(NSLOT, {}); ptdirty.assign(NSLOT, false); freep.clear();
+    for (uint32_t p = NPAGES; p-- > 0;) freep.push_back(p);
+    if (NSLOT == 1) reserve(0, maxctx);  // the tools: one sequence, pages in order
+    memset(state, 0, (size_t)(XO + 49 + NSLOT * NPMAX) * 4);  // nothing has run on the GPU yet: CPU writes are safe here
+    for (uint32_t s = 0; s < NSLOT; s++) { std::copy(spg[s].begin(), spg[s].end(), state + XO + 49 + s * NPMAX); ptdirty[s] = false; }
     if (sused) fprintf(stderr, "token embeddings in system RAM: %.1f MiB\n", sused / 1048576.0);
     fprintf(stderr, "weights %.1f MiB, KV cache %.1f MiB (ctx %u%s)\n", total / 1048576.0, kv.size / 1048576.0, maxctx, kv8 ? ", int8" : "");
+    if (NSLOT > 1) fprintf(stderr, "%u slots, ctx %u each, shared KV pool of %u tokens\n", NSLOT, maxctx, NCELL);
     if (hybrid) fprintf(stderr, "hybrid: %u attention + %u DeltaNet layers, recurrent state %.1f MiB\n", NATT, NLIN, (ssm.size + convst.size) / 1048576.0);
   }
 
@@ -369,10 +424,15 @@ struct Engine {
       P[k] = pipe("matvec_" + ty + "_t" + std::to_string(c.tpr) + ((q8 || ty == "q3k") && ty[2] == 'k' ? "_q8" : ""), {c.wg, K, 0, c.nr, norm, dual, add, c.ks, c.rb});
       if (c.ks > 1 && (mode != 1 || K % (256 * c.ks))) die(("K split only for add-out kinds with whole blocks: " + k).c_str());
     }
-    P["embed"] = pipe("embed", {D, embd.type == GGML_Q6_K ? 1u : embd.type == GGML_Q1_0 ? 2u : embd.type == GGML_Q2_0 ? 3u : embd.type == GGML_Q3_K ? 4u : 0u}); P["qk_rope"] = pipe("qk_rope", {HD, NROT, HD * (hybrid ? 2 : 1), 0, 0, 0, 0, 0, 0, kv8, 0, HD}); P["add_partials"] = pipe("add_partials", {});
-    { uint32_t mc = getenv("OURS_MINCH") ? atoi(getenv("OURS_MINCH")) : 96; P["attn_split"] = pipe("attn_split", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 0, 0, 0, 0, 0, kv8}); } P["attn_merge"] = pipe("attn_merge", {SPLITS, HD, hybrid});
+    const uint32_t et = embd.type == GGML_Q6_K ? 1u : embd.type == GGML_Q1_0 ? 2u : embd.type == GGML_Q2_0 ? 3u : embd.type == GGML_Q3_K ? 4u : 0u;
+    P["embed"] = pipe("embed", {D, et}, pgc()); P["qk_rope"] = pipe("qk_rope", {HD, NROT, HD * (hybrid ? 2 : 1), 0, 0, 0, 0, 0, 0, kv8, 0, HD}, pgc()); P["add_partials"] = pipe("add_partials", {});
+    { uint32_t mc = getenv("OURS_MINCH") ? atoi(getenv("OURS_MINCH")) : 96; P["attn_split"] = pipe("attn_split", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 0, 0, 0, 0, 0, kv8}, pgc());
+      if (NSLOT > 1) {  // multi-slot pass: every row its own sequence
+        P["embed_m"] = pipe("embed", {D, et}, pgc(true)); P["qk_rope_m"] = pipe("qk_rope", {HD, NROT, HD, 0, 0, 0, 0, 0, 0, kv8, 0, HD}, pgc(true));
+        P["attn_split_m"] = pipe("attn_split", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 0, 0, 0, 0, 0, kv8}, pgc(true));
+      } } P["attn_merge"] = pipe("attn_merge", {SPLITS, HD, hybrid});
     if (hybrid) {
-      uint32_t mc = 96; P["attn_dec"] = pipe("attn_dec", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 2 * HD, 0, 0, 0, 0, kv8, 0, HD});
+      uint32_t mc = 96; P["attn_dec"] = pipe("attn_dec", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 2 * HD, 0, 0, 0, 0, kv8, 0, HD}, pgc());
       P["gdn_conv"] = pipe("gdn_conv", {}); P["gdn_step"] = pipe("gdn_step", {NVH, NKH});
     } P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
   }
@@ -455,9 +515,9 @@ struct Engine {
       if (y.lin) { lin_layer(y, 1); continue; }
       mv(y.q, 0, x, y.attn_norm, q); mv(y.k, 0, x, y.attn_norm, k); mv(y.v, 0, x, y.attn_norm, v); barrier();  // q/k/v overlap
       PC r{}; r.a[0] = q; r.a[1] = k; r.a[2] = v; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * y.li) * kvl; r.a[6] = kv.addr + (2 * y.li + 1) * kvl;
-      r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
+      r.a[8] = rope_a; r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
       dispatch("qk_rope", NH + 2 * NKV, r); barrier();
-      PC a{}; a.a[0] = q; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = att; a.a[6] = q; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV;
+      PC a{}; a.a[0] = q; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = att; a.a[6] = q; a.u0 = NCELL; a.u1 = NH; a.u2 = NKV;
       dispatch(hybrid ? "attn_dec" : "attn_split", NKV * SPLITS, a); barrier();
       dispatch("attn_merge", NH, a); barrier();
       mv(y.o, 1, att, 0, x); barrier();
@@ -504,7 +564,7 @@ struct Engine {
     VkMemoryBarrier wb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
     vkCmdPipelineBarrier(scb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &wb, 0, nullptr, 0, nullptr);  // previous step done with state
     if (hybrid && pos == 0) { vkCmdFillBuffer(scb, ssm.b, 0, VK_WHOLE_SIZE, 0); vkCmdFillBuffer(scb, convst.b, 0, VK_WHOLE_SIZE, 0); }  // a new sequence
-    vkCmdUpdateBuffer(scb, host.b, so, 8, tp); vkCmdUpdateBuffer(scb, host.b, so + (2 + pos) * 4, 4, &token);
+    vkCmdUpdateBuffer(scb, host.b, so, 8, tp); vkCmdUpdateBuffer(scb, host.b, so + (2 + pos) * 4, 4, &token); put_slot(scb, false);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
     vkCmdPipelineBarrier(scb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     VK(vkEndCommandBuffer(scb));
@@ -540,7 +600,7 @@ struct Engine {
     }
     gp(head);
     for (uint32_t K : {D, NH * HD, F, hybrid ? VD : D}) for (uint32_t mode = 0; mode < 3; mode++) P[qk(K, mode)] = pipe("quant_rows", {K, mode});
-    if (!hybrid) P["attn_prefill"] = pipe("attn_prefill", {NH / NKV, getenv("OURS_ATT32") ? 0u : 1u, 0, 0, 0, 0, 0, 0, 0, kv8});  // OURS_ATT32: fp32-only attention
+    if (!hybrid) P["attn_prefill"] = pipe("attn_prefill", {NH / NKV, getenv("OURS_ATT32") ? 0u : 1u, 0, 0, 0, 0, 0, 0, 0, kv8}, pgc());  // OURS_ATT32: fp32-only attention
     fprintf(stderr, "prefill buffers %.1f MiB\n", n / 1048576.0);
   }
   static std::string gk(const Mat& m, bool add) { return std::string("gemm_") + ty(m.type) + std::to_string(m.K) + (add ? "a" : "w"); }
@@ -601,7 +661,7 @@ struct Engine {
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &wb, 0, nullptr, 0, nullptr);
         vkCmdFillBuffer(cb, ssm.b, 0, VK_WHOLE_SIZE, 0); vkCmdFillBuffer(cb, convst.b, 0, VK_WHOLE_SIZE, 0);
       }
-      set_state(&p0, 1, 1); set_state((const uint32_t*)toks, 2 + p0, T);
+      set_state(&p0, 1, 1); set_state((const uint32_t*)toks, 2 + p0, T); put_slot(cb);
       PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; dispatch("embed", T, e); barrier();
     }, false);
     const uint64_t kvl = kvbytes();
@@ -625,18 +685,18 @@ struct Engine {
       const uint32_t QW = NH * HD * (hybrid ? 2 : 1);
       gemm(y.q, false, T, PQ, QW); gemm(y.k, false, T, PK, NKV * HD); gemm(y.v, false, T, PV, NKV * HD); barrier();
       PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * y.li) * kvl; r.a[6] = kv.addr + (2 * y.li + 1) * kvl;
-      r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
+      r.a[8] = rope_a; r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
       dispatch("qk_rope", NH + 2 * NKV, r, T); barrier();
       if (hybrid) {  // shortcut: decode attention over VMAX-row chunks (each row reads its whole prefix); a head-dim-256 prefill kernel would be faster
         for (uint32_t c0 = 0; c0 < T; c0 += VMAX) {
           uint32_t rows = std::min(VMAX, T - c0);
           PC a{}; a.a[0] = PQ + (uint64_t)c0 * QW * 4; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT + (uint64_t)c0 * NH * HD * 4;
-          a.a[6] = a.a[0]; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV; a.u3 = c0;
+          a.a[6] = a.a[0]; a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = c0;
           dispatch("attn_dec", NKV * SPLITS, a, rows); barrier();
           dispatch("attn_merge", NH, a, rows); barrier();
         }
       } else {
-        PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = T;
+        PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = NCELL; a.u1 = NH; a.u2 = T;
         dispatch("attn_prefill", NKV, a, (T + 3) / 4); barrier();
       }
       quant(NH * HD, 0, PATT, 0, T); barrier();
@@ -659,7 +719,7 @@ struct Engine {
   }
   // Logits of rows r0 .. r0+n-1 (n <= LOGROWS) of the last micro-batch, into cached RAM: returns [n][NV].
   const float* pf_logits(uint32_t r0, uint32_t n) {
-    if (!pfl.size) pfl = alloc((size_t)LOGROWS * NV * 4, SYS);
+    pfl_init();
     pf_run([&] {
       quant(D, 1, PX + (uint64_t)r0 * D * 4, out_norm, n); barrier();
       gemm(head, false, n, PLOG, NV);
@@ -707,9 +767,13 @@ struct Engine {
     } else dispatch(kb, groups, pc);
   }
   std::map<uint32_t, VkCommandBuffer> vcb; std::map<uint32_t, VkQueryPool> vprof; std::map<uint32_t, std::vector<std::string>> vstage;  // pre-recorded verify pass per token count
-  VkCommandBuffer verify_cb(uint32_t T) {
-    if (vcb.count(T)) return vcb[T];
+  // multi: rows are separate sequences (one decode step each for several slots): token, position and slot per row from the
+  // row table (see multi()), attention per row in its own slot's pages.
+  VkCommandBuffer verify_cb(uint32_t T, bool multi = false) {
+    const uint32_t key = T | (multi ? 256u : 0u);
+    if (vcb.count(key)) return vcb[key];
     if (!q8) die("verify needs the int8 matvec path");
+    if (multi && hybrid) die("multi-slot passes are not supported for Qwen3.5");
     pf_init();
     if (hybrid && !vsave.size) vsave = alloc((size_t)NLIN * VMAX * (CD + 2 * NVH) * 4, DEV);
     VkCommandBuffer c; VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
@@ -719,10 +783,10 @@ struct Engine {
     VK(vkBeginCommandBuffer(cb, &bi));
     if (getenv("OURS_VPROF")) {  // per-stage timestamps of this pass (read by vbench)
       VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 1024; VK(vkCreateQueryPool(dev, &qi, nullptr, &qp));
-      vprof[T] = qp; vkCmdResetQueryPool(cb, qp, 0, 1024); vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 0);
+      vprof[key] = qp; vkCmdResetQueryPool(cb, qp, 0, 1024); vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qp, 0);
     }
     barrier();
-    PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; dispatch("embed", T, e); barrier();
+    PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; dispatch(multi ? "embed_m" : "embed", T, e); barrier();
     const uint64_t kvl = kvbytes();
     for (uint32_t l = 0; l < NL; l++) {
       const Layer& y = L[l];
@@ -745,14 +809,15 @@ struct Engine {
       }
       mvb(y.q, 0, PQ, T); mvb(y.k, 0, PK, T); mvb(y.v, 0, PV, T); barrier();
       PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * y.li) * kvl; r.a[6] = kv.addr + (2 * y.li + 1) * kvl;
-      r.a[8] = rope_a; r.u0 = maxctx; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
-      dispatch("qk_rope", NH + 2 * NKV, r, T); barrier();
-      PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT; a.u0 = maxctx; a.u1 = NH; a.u2 = NKV;
+      r.a[8] = rope_a; r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
+      dispatch(multi ? "qk_rope_m" : "qk_rope", NH + 2 * NKV, r, T); barrier();
+      PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT; a.u0 = NCELL; a.u1 = NH; a.u2 = NKV;
       // flash-decoding over all T rows at once (each K/V row read serves every token); OURS_VATT=0: one workgroup row per token
       if (hybrid) { a.a[6] = PQ; dispatch("attn_dec", NKV * SPLITS, a, T); }  // head dim 256, gate in PQ (merge)
+      else if (multi) dispatch("attn_split_m", NKV * SPLITS, a, T);
       else if (T <= 2 || (getenv("OURS_VATT") && !atoi(getenv("OURS_VATT")))) dispatch("attn_split", NKV * SPLITS, a, T);  // 2 rows: per-row split is cheaper
       else {  // the prefill kernel (one key per lane, 4 tokens x G heads per wave) with the keys split SPLITS ways
-        if (!P.count("attn_vsplit")) P["attn_vsplit"] = pipe("attn_prefill", {NH / NKV, getenv("OURS_ATT32") ? 0u : 1u, SPLITS, 0, 0, 0, 0, 0, 0, kv8});
+        if (!P.count("attn_vsplit")) P["attn_vsplit"] = pipe("attn_prefill", {NH / NKV, getenv("OURS_ATT32") ? 0u : 1u, SPLITS, 0, 0, 0, 0, 0, 0, kv8}, pgc());
         a.u2 = T; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, P["attn_vsplit"]); cur += (cur.empty() ? "" : "+") + std::string("attn_vsplit");
         a.a[7] = state_a; vkCmdPushConstants(cb, playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof a, &a); vkCmdDispatch(cb, NKV, (T + 3) / 4, SPLITS);
         a.u2 = NKV;
@@ -772,8 +837,8 @@ struct Engine {
     VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
     VK(vkEndCommandBuffer(cb));
-    std::swap(cb, c); qp = q0; vstage[T] = stage; stage.clear(); cur.clear();
-    return vcb[T] = c;
+    std::swap(cb, c); qp = q0; vstage[key] = stage; stage.clear(); cur.clear();
+    return vcb[key] = c;
   }
   // Runs tokens toks[0..T) at positions pos.. and returns the greedy pick after each (vout[0..T)). KV rows past what
   // the caller accepts are simply overwritten later. Afterwards state[1] = pos (the caller feeds or verifies next).
@@ -794,14 +859,49 @@ struct Engine {
       vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &wb, 0, nullptr, 0, nullptr);
       vkCmdFillBuffer(cb, ssm.b, 0, VK_WHOLE_SIZE, 0); vkCmdFillBuffer(cb, convst.b, 0, VK_WHOLE_SIZE, 0);
     }
-    set_state(&pos, 1, 1); set_state((const uint32_t*)toks, 2 + pos, T);
+    set_state(&pos, 1, 1); set_state((const uint32_t*)toks, 2 + pos, T); put_slot(cb);
     VK(vkEndCommandBuffer(cb));
     VkCommandBuffer both[2] = {cb, c}; std::swap(cb, scb_v);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 2; si.pCommandBuffers = both;
     VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
     return vout;
   }
-  VkCommandPool vpool = VK_NULL_HANDLE; VkCommandBuffer scb_v = VK_NULL_HANDLE;
+  VkCommandPool vpool = VK_NULL_HANDLE; VkCommandBuffer scb_v = VK_NULL_HANDLE, mpost = VK_NULL_HANDLE;
+  // One decode step for several slots at once (each weight read once for all of them): row t = {token, position, slot}
+  // (pages already reserved). Returns the greedy pick per row (vout); rows with logits[t] set also get their logits copied
+  // to their slot's area (logits_now()'s).
+  const uint32_t* multi(const std::vector<uint32_t>& rows, const std::vector<bool>& logits) {
+    const uint32_t T = rows.size() / 3; if (T < 2 || T > VMAX) die("multi: 2 to VMAX rows");
+    VkCommandBuffer c = verify_cb(T, true);
+    pfl_init();
+    if (!vpool) {
+      VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+      VK(vkCreateCommandPool(dev, &ci, nullptr, &vpool));
+    }
+    if (!scb_v || !mpost) {
+      VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, vpool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+      if (!scb_v) VK(vkAllocateCommandBuffers(dev, &ai, &scb_v));
+      VK(vkAllocateCommandBuffers(dev, &ai, &mpost));
+    }
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK(vkResetCommandBuffer(scb_v, 0)); VK(vkBeginCommandBuffer(scb_v, &bi));
+    std::swap(cb, scb_v); set_state(rows.data(), XO + 1, rows.size()); put_slot(cb); std::swap(cb, scb_v);
+    VK(vkEndCommandBuffer(scb_v));
+    VK(vkResetCommandBuffer(mpost, 0)); VK(vkBeginCommandBuffer(mpost, &bi));
+    std::vector<VkBufferCopy> cp;
+    for (uint32_t t = 0; t < T; t++) if (logits[t]) cp.push_back({PLOG - pf.addr + (VkDeviceSize)t * NV * 4, slot_rows(rows[3 * t + 2]), (VkDeviceSize)NV * 4});
+    VkMemoryBarrier b1{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+    vkCmdPipelineBarrier(mpost, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b1, 0, nullptr, 0, nullptr);
+    if (!cp.empty()) vkCmdCopyBuffer(mpost, pf.b, pfl.b, cp.size(), cp.data());
+    VkMemoryBarrier b2{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(mpost, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b2, 0, nullptr, 0, nullptr);
+    VK(vkEndCommandBuffer(mpost));
+    VkCommandBuffer all[3] = {scb_v, c, mpost};
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 3; si.pCommandBuffers = all;
+    VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
+    return vout;
+  }
+  const float* slot_logits(uint32_t s) const { return (const float*)(pfl.map + slot_rows(s)); }
   // Qwen3.5 after a verify pass: replay the first n rows (the accepted tokens) of every DeltaNet layer into its state,
   // from the inputs the pass kept. Other models: nothing to do (rejected KV rows are simply overwritten later).
   Buf vsave{}; std::map<uint32_t, VkCommandBuffer> ccb;
@@ -829,19 +929,21 @@ struct Engine {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &ccb[n];
     VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
   }
-  // Logits of the last decode step or prefill (last row), into cached RAM (sampling).
+  // Logits into cached RAM, each slot its own VMAX rows (sampling): the last decode step or prefill (last row) ...
+  void pfl_init() { if (!pfl.size) pfl = alloc((size_t)std::max(LOGROWS, NSLOT * VMAX) * NV * 4, SYS); }
+  VkDeviceSize slot_rows(uint32_t s) const { return (VkDeviceSize)s * VMAX * NV * 4; }
   const float* logits_now() {
-    if (!pfl.size) pfl = alloc((size_t)LOGROWS * NV * 4, SYS);
-    pf_run([&] { to_transfer(); VkBufferCopy bc{logits_a - host.addr, 0, (VkDeviceSize)NV * 4}; vkCmdCopyBuffer(cb, host.b, pfl.b, 1, &bc); });
-    return (const float*)pfl.map;
+    pfl_init();
+    pf_run([&] { to_transfer(); VkBufferCopy bc{logits_a - host.addr, slot_rows(cur_slot), (VkDeviceSize)NV * 4}; vkCmdCopyBuffer(cb, host.b, pfl.b, 1, &bc); });
+    return (const float*)(pfl.map + slot_rows(cur_slot));
   }
-  // Logits of the last verify pass ([T][NV], cached RAM) for check / kld.
+  // ... or the last verify pass ([T][NV]; also check / kld).
   const float* verify_logits(uint32_t T) {
-    if (!pfl.size) pfl = alloc((size_t)LOGROWS * NV * 4, SYS);
+    pfl_init();
     pf_run([&] {
-      to_transfer(); VkBufferCopy bc{PLOG - pf.addr, 0, (VkDeviceSize)T * NV * 4}; vkCmdCopyBuffer(cb, pf.b, pfl.b, 1, &bc);
+      to_transfer(); VkBufferCopy bc{PLOG - pf.addr, slot_rows(cur_slot), (VkDeviceSize)T * NV * 4}; vkCmdCopyBuffer(cb, pf.b, pfl.b, 1, &bc);
     });
-    return (const float*)pfl.map;
+    return (const float*)(pfl.map + slot_rows(cur_slot));
   }
 };
 
@@ -903,6 +1005,125 @@ struct Sampler {
   }
 };
 
+
+// GPU access for generations. Direct (the tools): every call runs at once. Threaded (the server, up to NSLOT generations
+// at once): one worker thread owns the GPU. It runs exclusive jobs (prefill micro-batches, verify passes) one at a time,
+// and merges the plain decode steps of all generating slots into one multi-slot pass (each weight read once for all).
+struct Sched {
+  Engine& e; bool threaded = false;
+  std::mutex m; std::condition_variable cv;
+  struct Job { uint32_t slot; const std::function<void()>* f; bool done = false; };
+  struct Row { uint32_t slot; int32_t tok; uint32_t pos; bool logits; int32_t out = -1; bool done = false; };
+  std::deque<Job*> jobs; std::vector<Row*> rows;
+  std::vector<char> busy, dec; std::vector<double> lastuse; uint32_t nbusy = 0, ndec = 0;  // dec: in its decode loop
+  std::vector<uint64_t> ticket; uint64_t tickets = 0;  // arrival order of the slots' generations: their jobs run oldest first
+  std::function<void(uint32_t)> drop;  // forget slot s's cached history (its pages are being taken)
+  std::function<uint32_t(uint32_t, const std::vector<int32_t>&)> cached;  // tokens of a prompt that slot s has cached
+  explicit Sched(Engine& en) : e(en), busy(en.NSLOT, 0), dec(en.NSLOT, 0), lastuse(en.NSLOT, 0), ticket(en.NSLOT, 0) {}
+
+  void start() { threaded = true; std::thread([this] { worker(); }).detach(); }
+  // Runs f with the GPU to itself, as slot s.
+  void excl(uint32_t s, const std::function<void()>& f) {
+    if (!threaded) { e.cur_slot = s; f(); return; }
+    Job j{s, &f}; std::unique_lock<std::mutex> lk(m);
+    if (dec[s]) ndec--;  // the batched steps don't wait for this slot meanwhile
+    jobs.push_back(&j); cv.notify_all();
+    cv.wait(lk, [&] { return j.done; });
+    if (dec[s]) ndec++;
+  }
+  // Pages for positions < npos of slot s; when the pool is short, those of idle slots (least recently used first) are
+  // taken. GPU thread only. false: no room (past the context, or the pool is held by running generations).
+  bool reserve(uint32_t s, uint32_t npos) {
+    if ((npos + Engine::PAGE - 1) / Engine::PAGE > e.NPMAX) return false;
+    while (!e.reserve(s, npos)) {
+      std::lock_guard<std::mutex> lk(m); int v = -1;
+      for (uint32_t i = 0; i < e.NSLOT; i++) if (i != s && !busy[i] && !e.spg[i].empty() && (v < 0 || lastuse[i] < lastuse[v])) v = i;
+      if (v < 0) return false;
+      if (drop) drop(v);
+      e.release(v, 0);
+    }
+    return true;
+  }
+  // One decode step of slot s: token tok at position pos. Returns the greedy pick, or with logits 0 and the logits at
+  // e.slot_logits(s); -1: no KV room left.
+  int32_t step(uint32_t s, int32_t tok, uint32_t pos, bool logits) {
+    if (!threaded) { Row r{s, tok, pos, logits}; std::vector<Row*> b{&r}; run(b); return r.out; }
+    Row r{s, tok, pos, logits}; std::unique_lock<std::mutex> lk(m);
+    rows.push_back(&r); cv.notify_all();
+    cv.wait(lk, [&] { return r.done; });
+    return r.out;
+  }
+  // A new generation: waits for an idle slot; takes the one with the longest cached prefix of the prompt, else the one
+  // used longest ago.
+  uint32_t acquire(const std::vector<int32_t>& prompt) {
+    std::unique_lock<std::mutex> lk(m);
+    cv.wait(lk, [&] { return nbusy < e.NSLOT; });
+    int best = -1; uint32_t bl = 0;
+    for (uint32_t i = 0; i < e.NSLOT; i++) if (!busy[i]) {
+      uint32_t c = cached ? cached(i, prompt) : 0;
+      if (best < 0 || c > bl || (c == bl && lastuse[i] < lastuse[best])) { best = i; bl = c; }
+    }
+    busy[best] = 1; nbusy++; ticket[best] = ++tickets;
+    return best;
+  }
+  void release(uint32_t s) {
+    std::lock_guard<std::mutex> lk(m);
+    if (dec[s]) { dec[s] = 0; ndec--; }
+    busy[s] = 0; nbusy--; lastuse[s] = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); cv.notify_all();
+  }
+  void decoding(uint32_t s, bool on) { std::lock_guard<std::mutex> lk(m); if (dec[s] != on) { dec[s] = on; if (on) ndec++; else ndec--; } cv.notify_all(); }
+  bool solo() { std::lock_guard<std::mutex> lk(m); return nbusy <= 1; }
+  bool others_decoding(uint32_t s) { std::lock_guard<std::mutex> lk(m); for (uint32_t i = 0; i < e.NSLOT; i++) if (i != s && dec[i]) return true; return false; }
+  // From inside a job (GPU thread): decode steps of the generating slots for about `share` seconds (at least one), so a
+  // long job does not stall them. The caller's slot must be set again after (e.cur_slot).
+  void yield(double share) {
+    if (!threaded) return;
+    std::unique_lock<std::mutex> lk(m);
+    auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(std::max(share, 0.02));
+    while (ndec && cv.wait_until(lk, end, [&] { return !rows.empty() || !ndec; }) && ndec) steps_now(lk);  // (waiting frees m)
+  }
+  // Waits until some generation ends (its pages may be free then).
+  void wait_release() { std::unique_lock<std::mutex> lk(m); uint32_t n0 = nbusy; cv.wait_for(lk, std::chrono::milliseconds(200), [&] { return nbusy < n0; }); }
+
+ private:
+  void worker() {
+    std::unique_lock<std::mutex> lk(m);
+    for (;;) {
+      cv.wait(lk, [&] { return !jobs.empty() || !rows.empty(); });
+      steps_now(lk);
+      if (!jobs.empty()) {
+        // the oldest generation's job first: prompts are taken one after another (first tokens come in arrival order)
+        auto it = std::min_element(jobs.begin(), jobs.end(), [&](Job* a, Job* b) { return ticket[a->slot] < ticket[b->slot]; });
+        Job* j = *it; jobs.erase(it);
+        lk.unlock(); e.cur_slot = j->slot; (*j->f)(); lk.lock();
+        j->done = true; cv.notify_all();
+      }
+    }
+  }
+  void steps_now(std::unique_lock<std::mutex>& lk) {  // GPU thread, m held: the pending decode steps as one pass
+    // the other generating slots' next steps are usually a moment away: wait (briefly) so they share the pass
+    if (!rows.empty() && rows.size() < ndec) cv.wait_for(lk, std::chrono::milliseconds(3), [&] { return rows.size() >= ndec; });
+    if (rows.empty()) return;
+    std::vector<Row*> b; b.swap(rows);
+    lk.unlock(); run(b); lk.lock();
+    for (Row* r : b) r->done = true;
+    cv.notify_all();
+  }
+  void run(std::vector<Row*>& b) {  // GPU thread: one row alone takes the decode path (its own tuned kernels)
+    std::vector<Row*> ok;
+    for (Row* r : b) { if (reserve(r->slot, r->pos + 1)) ok.push_back(r); else r->out = -1; }
+    if (ok.size() == 1) {
+      Row* r = ok[0]; e.cur_slot = r->slot; e.feed(r->tok, r->pos);
+      if (r->logits) { e.logits_now(); r->out = 0; } else r->out = e.state[0];
+    } else if (ok.size() > 1) {
+      std::vector<uint32_t> t; std::vector<bool> lg;
+      for (Row* r : ok) { t.insert(t.end(), {(uint32_t)r->tok, r->pos, r->slot}); lg.push_back(r->logits); }
+      const uint32_t* o = e.multi(t, lg);
+      for (size_t i = 0; i < ok.size(); i++) ok[i]->out = ok[i]->logits ? 0 : (int32_t)o[i];
+    }
+  }
+};
+
 // Greedy generation with speculative decoding (Step 4). spec 0: plain; 1: n-gram prompt lookup; 2: draft model;
 // 3: n-gram when it matches, else draft model. Keeps the token history between calls, so a new prompt that shares a
 // prefix with the last conversation only prefills the new part (prompt cache). OURS_DRAFT = max draft tokens (default 7).
@@ -912,9 +1133,11 @@ struct Generator {
   uint32_t kvn = 0, dpos = 0;  // dpos: draft model's valid KV positions
   bool lazy_draft = false;
   double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VMAX + 1] = {0}, dcost = 0;
-  struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; };
+  struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; bool oom = false; };
+  Sched* S; std::unique_ptr<Sched> own; uint32_t slot = 0;  // GPU access (server: shared by the slots' generators); this one's slot
 
-  Generator(Engine& en, uint32_t sp, const char* draft_model) : e(en), spec(sp) {
+  Generator(Engine& en, uint32_t sp, const char* draft_model, Sched* sch = nullptr, uint32_t sl = 0) : e(en), spec(sp), S(sch), slot(sl) {
+    if (!S) { own.reset(new Sched(e)); S = own.get(); }
     if (e.hybrid && spec >= 2) { fprintf(stderr, "note: no draft model for Qwen3.5 yet: n-gram drafts only\n"); spec = 1; }
     kmax = std::min<uint32_t>(getenv("OURS_DRAFT") ? atoi(getenv("OURS_DRAFT")) : 7, Engine::VMAX - 1);  // > 8 tokens cost two weight passes on this card
     nmin = getenv("OURS_NGRAM_MIN") ? atoi(getenv("OURS_NGRAM_MIN")) : 2;
@@ -975,53 +1198,95 @@ struct Generator {
   // Generates up to n tokens after prompt; emit(token) gets each one (false: stop after it). Greedy, or sampled with sp.
   // Sampled speculation: drafts are deterministic proposals (n-gram match, draft model's greedy pick), so draft token x
   // is accepted with probability p(x), and on rejection the token is drawn from p without x: exactly p's distribution.
+  // Tokens of prompt whose KV this generator still holds (the prompt cache).
+  uint32_t cached(const std::vector<int32_t>& prompt) const {
+    uint32_t np = prompt.size(), c = 0; while (c < kvn && c + 1 < np && c < h.size() && h[c] == prompt[c]) c++;
+    return e.hybrid && c < kvn ? 0 : c;  // the recurrent state only exists for the whole history: reuse it only if all of it matches
+  }
+  void forget() { h.clear(); kvn = 0; dpos = 0; }  // its pages were taken (server)
   template <class Emit> Stats generate(const std::vector<int32_t>& prompt, uint32_t n, Emit emit, Sampler* sp = nullptr) {
     Stats st; uint32_t np = prompt.size();
     if (!np || np + n + Engine::VMAX > e.maxctx) die("prompt empty or longer than the context");
-    uint32_t c = 0; while (c < kvn && c < np - 1 && h[c] == prompt[c]) c++;  // reuse the KV cache for the common prefix
-    if (e.hybrid && c < kvn) c = 0;  // the recurrent state only exists for the whole history: reuse it only if all of it matches
-    st.cached = c; h.assign(prompt.begin(), prompt.end());
+    uint32_t c = cached(prompt);  // reuse the KV cache for the common prefix
+    st.cached = c; h.assign(prompt.begin(), prompt.end()); kvn = c;
     // Qwen3.5: calibration's decode step would write the recurrent state, so it runs first, at position 0 (the prefill then starts over)
-    if (spec && !cost[1] && e.hybrid) { calibrate(prompt[0], 0); c = 0; st.cached = 0; }
-    double tp = now(); e.prefill(h.data() + c, np - c, c);
+    if (spec && !cost[1] && e.hybrid) { S->excl(slot, [&] { calibrate(prompt[0], 0); }); c = 0; st.cached = 0; kvn = 0; }
+    auto draw = [&](const float* lo) { sp->dist(lo, e.NV); return sp->draw(); };
+    // the prompt in micro-batches, one GPU job (prompts are taken in arrival order); the other slots' decode steps run
+    // between micro-batches. When the KV pool is full, wait for running generations to end.
+    double tp = now(); int32_t tok = 0;
+    for (uint32_t c0 = c; c0 < np;) {
+      bool room = true;
+      S->excl(slot, [&] {
+        while (c0 < np) {
+          // while others generate, 128-token pieces (same speed: they wait at most one piece between their steps)
+          uint32_t T = std::min(S->others_decoding(slot) ? 128u : Engine::UB, np - c0); bool last = c0 + T >= np;
+          if (!(room = S->reserve(slot, c0 + T))) return;
+          double t1 = now(); e.cur_slot = slot; e.pf_init(); e.prefill_ub(h.data() + c0, T, c0, last); VK(vkQueueWaitIdle(queue)); e.pci = 0;
+          if (last) { if (sp) e.logits_now(); else tok = e.state[0]; }
+          c0 += T; kvn = c0;
+          if (c0 < np) S->yield(0.5 * (now() - t1));  // generating slots get a third of the GPU meanwhile
+        }
+      });
+      if (!room) {
+        if (S->others_decoding(slot)) { S->wait_release(); continue; }
+        st.oom = true; st.prefill_s = now() - tp; return st;
+      }
+    }
     if (dm) dpos = std::min(dpos, c);
     // eager: the draft model's KV joins the prompt now (counted as prefill, as llama.cpp does); lazy (server): it catches up
     // on its first draft, after the first token is out
-    if (dm && !lazy_draft) { dm->prefill(h.data() + dpos, np - dpos, dpos, false); dpos = np; }
+    if (dm && !lazy_draft) { S->excl(slot, [&] { dm->prefill(h.data() + dpos, np - dpos, dpos, false); }); dpos = np; }
     st.prefill_s = now() - tp;
-    auto draw = [&](const float* lo) { sp->dist(lo, e.NV); return sp->draw(); };
-    int32_t tok = sp ? draw(e.logits_now()) : (int32_t)e.state[0]; uint32_t pos = np;
-    if (spec && !cost[1]) calibrate(tok, pos);
-    std::vector<int32_t> d, in;
+    if (sp) tok = draw(e.slot_logits(slot));
+    uint32_t pos = np;
+    if (spec && !cost[1]) S->excl(slot, [&] { if (S->reserve(slot, pos + kmax + 1)) calibrate(tok, pos); });
+    std::vector<int32_t> d, in; std::vector<uint32_t> vo;
+    S->decoding(slot, true);
     double t = now(); bool go = true;
     while (go && st.made < n) {
       h.push_back(tok); st.made++; kvn = pos;  // h[pos] = tok
       if (!emit(tok) || st.made >= n) break;
       uint32_t avail = std::min(kmax, n - st.made); int src = 0;
+      // drafts only while this is the only generation: with others, plain steps share one batched pass
+      const bool alone = S->solo();
       // each source's best draft length and expected tokens/s; the better one runs (or a plain step if neither pays)
       double rn = 0, rd = 0; uint32_t kn = 0, kd = 0;
-      if (spec == 1 || spec == 3) { src = lookup(d, avail); if (src) { kn = pick(src, d.size(), 0, &rn); if (!kn) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } } }
-      if (dm) { kd = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02), &rd); if (!kd) alpha[1] += (0.7 - alpha[1]) * 0.03; }
+      if (alone && (spec == 1 || spec == 3)) { src = lookup(d, avail); if (src) { kn = pick(src, d.size(), 0, &rn); if (!kn) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } } }
+      if (alone && dm) { kd = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02), &rd); if (!kd) alpha[1] += (0.7 - alpha[1]) * 0.03; }
       if (src && (!kd || rn >= rd)) d.resize(kn);
-      else if (kd) { draft(d, pos, kd); src = 1; }
+      else if (kd) { S->excl(slot, [&] { draft(d, pos, kd); }); src = 1; }
       else src = 0;
       if (!src) d.clear();
       st.steps++;
-      double ts = now();
-      if (d.empty()) { e.feed(tok, pos); pos++; tok = sp ? draw(e.logits_now()) : (int32_t)e.state[0]; ema(cost[1], now() - ts, 0.1); continue; }
-      in.assign(1, tok); in.insert(in.end(), d.begin(), d.end());
-      const uint32_t* o = e.verify(in.data(), in.size(), pos);
+      double ts = now(); const float* L = nullptr;
+      if (!d.empty()) {
+        in.assign(1, tok); in.insert(in.end(), d.begin(), d.end()); bool room = true;
+        S->excl(slot, [&] {
+          if (!(room = S->reserve(slot, pos + in.size()))) return;
+          const uint32_t* o = e.verify(in.data(), in.size(), pos); vo.assign(o, o + in.size());
+          if (sp) L = e.verify_logits(in.size());
+        });
+        if (!room) d.clear();  // near the end of the room: a plain step instead
+      }
+      if (d.empty()) {
+        int32_t g = S->step(slot, tok, pos, sp != nullptr);
+        if (g < 0) { st.oom = true; break; }
+        pos++; tok = sp ? draw(e.slot_logits(slot)) : g;
+        if (alone) ema(cost[1], now() - ts, 0.1);
+        continue;
+      }
       uint32_t a = 0; int32_t next;
-      if (!sp) { while (a < d.size() && o[a] == (uint32_t)d[a]) a++; next = o[a]; }
+      if (!sp) { while (a < d.size() && vo[a] == (uint32_t)d[a]) a++; next = vo[a]; }
       else {
-        const float* L = e.verify_logits(in.size()); next = -1;
+        next = -1;
         for (; a < d.size(); a++) {
           sp->dist(L + (size_t)a * e.NV, e.NV);
           if (sp->uni() >= sp->prob(d[a])) { next = sp->draw(d[a]); break; }
         }
         if (next < 0) next = draw(L + (size_t)a * e.NV);
       }
-      if (getenv("OURS_SPECDBG")) { fprintf(stderr, "pos %u src %d dpos %u:", pos, src, dpos); for (size_t i = 0; i < d.size(); i++) fprintf(stderr, " %d/%u", d[i], o[i]); if (sp) fprintf(stderr, " (sampled)"); fprintf(stderr, " -> %u\n", a); }
+      if (getenv("OURS_SPECDBG")) { fprintf(stderr, "pos %u src %d dpos %u:", pos, src, dpos); for (size_t i = 0; i < d.size(); i++) fprintf(stderr, " %d/%u", d[i], vo[i]); if (sp) fprintf(stderr, " (sampled)"); fprintf(stderr, " -> %u\n", a); }
       // each draft token tried is one Bernoulli trial: accepted ones succeed, the first rejected one fails
       for (uint32_t i = 0; i < std::min<uint32_t>(a + 1, d.size()); i++) alpha[src] += ((i < a ? 1.0 : 0.0) - alpha[src]) * 0.1;
       st.vsteps++; st.drafted += d.size(); st.accepted += a;
@@ -1029,12 +1294,13 @@ struct Generator {
       for (uint32_t i = 0; i < a && go && st.made < n; i++) { h.push_back(d[i]); st.made++; kvn = base + 1 + i; go = emit(d[i]); }
       bool stop = !go || st.made >= n;
       uint32_t keep = stop ? std::min<uint32_t>(kvn + 1, base + a + 1) : base + a + 1;  // KV holds the accepted drafts too
-      e.commit(keep - base);  // Qwen3.5: the recurrent state takes exactly the kept tokens
+      if (e.hybrid) S->excl(slot, [&] { e.commit(keep - base); });  // Qwen3.5: the recurrent state takes exactly the kept tokens
       ema(cost[in.size()], now() - ts, 0.2);
       if (stop) { kvn = keep; break; }
       pos += a + 1; tok = next;
       if (dm) dpos = std::min(dpos, pos);  // draft KV past the accepted tokens holds rejected ones
     }
+    S->decoding(slot, false);
     st.decode_s = now() - t;
     return st;
   }
@@ -1063,12 +1329,17 @@ static int samptest() {
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "samptest") return samptest();
-  if (argc < 3 || (argc < 4 && std::string(argv[1]) != "serve")) die("usage: ours check <model> <ref.bin> | ours bench <model> <n_prompt> <n_gen> | ours gen ... | ours-server serve <model> [options]");
+  if (argc < 3 || (argc < 4 && std::string(argv[1]) != "serve" && std::string(argv[1]) != "multitest")) die("usage: ours check <model> <ref.bin> | ours bench <model> <n_prompt> <n_gen> | ours gen ... | ours-server serve <model> [options]");
   std::string exe = argv[0]; spvDir = exe.substr(0, exe.rfind('/') + 1) + "shaders";
   std::string cmd = argv[1];
   init_vulkan();
   Engine e; e.tuneDir = exe.substr(0, exe.rfind('/') + 1) + "../../../../models/tune";  // build/native/engines/ours -> repo
   if (const char* td = getenv("OURS_TUNE_DIR")) e.tuneDir = td;
+  if (cmd == "multitest") e.NSLOT = 3;
+  if (cmd == "serve") for (int i = 3; i + 1 < argc; i += 2) {  // the slots and the KV pool are sized at load
+    if (std::string(argv[i]) == "--parallel") e.NSLOT = std::max(1, std::min((int)Engine::VMAX, atoi(argv[i + 1])));
+    else if (std::string(argv[i]) == "--kv-pool") e.pool_req = std::max(0, atoi(argv[i + 1]));
+  }
   double t0 = now(); e.load(argv[2], getenv("OURS_CTX") ? atoi(getenv("OURS_CTX")) : 4096); e.pipelines(); e.record(cmd == "profile", cmd == "check" || cmd == "kld" || cmd == "determinism");
   fprintf(stderr, "loaded in %.2f s\n", now() - t0);
   if (cmd == "serve") {
@@ -1079,6 +1350,38 @@ int main(int argc, char** argv) {
 #endif
   }
 
+  if (cmd == "multitest") {  // ours multitest <model>: multi-slot decode passes give the logits each slot gets alone
+    std::mt19937 rng(5); std::shuffle(e.freep.begin(), e.freep.end(), rng);  // scattered pages
+    const uint32_t L[3] = {240, 500, 700}, K = 40;
+    auto seq = [&](uint32_t s, uint32_t i) { return (int32_t)((i * 7919u + 13u + 1000u * s) % (e.NV - 1000)); };
+    std::vector<std::vector<float>> ref(3);
+    for (uint32_t s = 0; s < 3; s++) {  // alone: prefill, then K steps (feed path)
+      e.cur_slot = s; if (!e.reserve(s, L[s] + K)) die("pool");
+      std::vector<int32_t> p(L[s]); for (uint32_t i = 0; i < L[s]; i++) p[i] = seq(s, i);
+      e.prefill(p.data(), L[s], 0);
+      for (uint32_t k = 0; k < K; k++) { e.feed(seq(s, L[s] + k), L[s] + k); const float* lo = e.logits_now(); ref[s].insert(ref[s].end(), lo, lo + e.NV); }
+    }
+    for (uint32_t s = 0; s < 3; s++) { e.cur_slot = s; std::vector<int32_t> p(L[s]); for (uint32_t i = 0; i < L[s]; i++) p[i] = seq(s, i); e.prefill(p.data(), L[s], 0); }
+    double maxd = 0, kls = 0; uint32_t agree = 0, gpu_ok = 0;
+    for (uint32_t k = 0; k < K; k++) {  // together: one pass per step, slot order rotating
+      std::vector<uint32_t> rows; std::vector<bool> lg(3, true);
+      for (uint32_t j = 0; j < 3; j++) { uint32_t s = (j + k) % 3; rows.insert(rows.end(), {(uint32_t)seq(s, L[s] + k), L[s] + k, s}); }
+      if (getenv("OURS_MT_BAD")) std::swap(rows[2], rows[5]);  // negative control: two rows read each other's KV pages
+      const uint32_t* o = e.multi(rows, lg);
+      for (uint32_t j = 0; j < 3; j++) {
+        uint32_t s = rows[3 * j + 2]; const float* lo = e.slot_logits(s), *r = &ref[s][(size_t)k * e.NV];
+        uint32_t a = 0, b = 0; for (uint32_t v = 0; v < e.NV; v++) { maxd = std::max(maxd, (double)fabs(lo[v] - r[v])); if (lo[v] > lo[a]) a = v; if (r[v] > r[b]) b = v; }
+        agree += a == b; gpu_ok += o[j] == a;
+        double zr = 0, zo = 0, kl = 0; for (uint32_t v = 0; v < e.NV; v++) { zr += exp(r[v] - r[b]); zo += exp(lo[v] - lo[a]); }
+        for (uint32_t v = 0; v < e.NV; v++) { double pr = r[v] - r[b] - log(zr); kl += exp(pr) * (pr - (lo[v] - lo[a] - log(zo))); }
+        kls += kl;
+      }
+    }
+    // the batched matvec rounds differently from the decode one (as in verify passes): near-ties may flip, logits stay close
+    printf("{\"rows\": %u, \"top1_agree\": %u, \"gpu_argmax_ok\": %u, \"mean_kl\": %.6f, \"max_abs_logit_diff\": %.4f}\n", 3 * K, agree, gpu_ok, kls / (3 * K), maxd);
+    bool ok = gpu_ok == 3 * K && kls / (3 * K) < 0.005 && maxd < 1.0; printf("multitest: %s\n", ok ? "ok" : "FAILED");
+    return ok ? 0 : 1;
+  }
   if (cmd == "check") {
     FILE* f = fopen(argv[3], "rb"); if (!f) die("no ref file");
     int32_t n, nv; fread(&n, 4, 1, f); fread(&nv, 4, 1, f);

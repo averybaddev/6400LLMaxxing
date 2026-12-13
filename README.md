@@ -73,6 +73,14 @@ n-gram speculation on the other models (ours only, plain -> speculative, tok/s, 
 | ours-server, plain | **1.91 s** | **0.498** / 0.111 / 0.112 / 0.114 s | **45.5 / 47.0 / 46.2 / 44.7** |
 | ours-server, n-gram (default) | 2.16 s | **0.493** / 0.111 / 0.112 / 0.114 s | **62.2** / 44.6 / 48.5 / **55.8** |
 
+### Several users at once (server `--parallel`, chat, 200 tokens each, total tok/s)
+| | 1 user | 4 users | 5 users |
+|---|---|---|---|
+| Bonsai-8B, llama-server (`-np 4 -kvu`, q8 KV) | 31.6 | 51.1 | |
+| Bonsai-8B, ours-server (int8 KV) | **86.0** | **141.3** | **152.0** |
+| Llama-3.2-3B, llama-server | 53.2 | 70.4 | 100.0 |
+| Llama-3.2-3B, ours-server | **61.8** | **152.7** | **172.6** |
+
 ## Build
 ```
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4
@@ -91,6 +99,6 @@ build/native/engines/ours/ours-server serve <model.gguf> --port 8090    # OpenAI
 Environment: `OURS_CTX` (context, default 4096), `OURS_KV8=1` (int8 KV cache), `OURS_DRAFT_MODEL` (draft model for `gen` spec 2/3).
 
 ## Tools
-`tools/bench.py` (harness: cooldown, 5 reps, telemetry), `tools/spec_bench.py`, `tools/server_bench.py`,
+`tools/bench.py` (harness: cooldown, 5 reps, telemetry), `tools/spec_bench.py`, `tools/server_bench.py`, `tools/parallel_bench.py`,
 `tools/quality.py` (wikitext KLD gate), `tools/check_all.sh` (all models, all paths vs llama.cpp),
 `tools/tune_matvec.py` / `tools/tune_verify.py` (per-model launch shapes in `models/tune/`).

@@ -20,7 +20,7 @@ shared uvec4 qh[R][16];         // q rows as packed halves (H16)
 shared vec4 ps[R][16];          // this chunk's p per row, 64 keys
 void main() {
   uint kvh = gl_WorkGroupID.x, t0 = gl_WorkGroupID.y * QB, lane = gl_LocalInvocationID.x, NH = pc.u1, T = pc.u2;
-  uint p0 = U32(pc.a7).v[1];
+  uint p0 = U32(pc.a7).v[1], sl = st_slot(0);
   for (uint i = lane; i < R * 32; i += 64) {
     uint r = i / 32, q = min(t0 + r / G, T - 1u), h = kvh * G + r % G;
     vec4 qv = V4(pc.a0).v[(q * NH + h) * 32 + i % 32] * 0.08838834764831845;  // 1/sqrt(128) folded into q
@@ -37,7 +37,7 @@ void main() {
     uint key = c0 + lane;
     float s[R];
     for (uint r = 0; r < R; r++) s[r] = 0.0;
-    uint krow = kvh * pc.u0 + min(key, ks1 - 1u), NKVH = NH / G;
+    uint krow = kvh * pc.u0 + cell(sl, min(key, ks1 - 1u)), NKVH = NH / G;
     if (H16) for (uint sl = 0; sl < 4; sl++) {  // 32 dims at a time
       uvec4 kw[4];
       for (uint u = 0; u < 4; u++) kw[u] = kload(pc.a1, pc.u0, NKVH, krow, 4 * sl + u);
@@ -74,7 +74,7 @@ void main() {
       for (uint r = 0; r < R; r++) oh[r] = f16vec2(0.0);
       for (uint k4 = 0; k4 < cnt; k4 += 4) {
         f16vec2 v[4];
-        for (uint j = 0; j < 4; j++) v[j] = unpackFloat2x16(vload(pc.a2, pc.u0, NH / G, kvh * pc.u0 + min(c0 + k4 + j, ks1 - 1u), lane));
+        for (uint j = 0; j < 4; j++) v[j] = unpackFloat2x16(vload(pc.a2, pc.u0, NH / G, kvh * pc.u0 + cell(sl, min(c0 + k4 + j, ks1 - 1u)), lane));
         for (uint r = 0; r < R; r++) {
           f16vec4 pp = f16vec4(ps[r][k4 / 4]);
           oh[r] = fma(f16vec2(pp.x), v[0], oh[r]); oh[r] = fma(f16vec2(pp.y), v[1], oh[r]);
@@ -84,7 +84,7 @@ void main() {
       for (uint r = 0; r < R; r++) o[r] += vec2(oh[r]);
     } else for (uint k4 = 0; k4 < cnt; k4 += 4) {
       vec2 v[4];
-      for (uint j = 0; j < 4; j++) v[j] = unpackHalf2x16(vload(pc.a2, pc.u0, NH / G, kvh * pc.u0 + min(c0 + k4 + j, ks1 - 1u), lane));
+      for (uint j = 0; j < 4; j++) v[j] = unpackHalf2x16(vload(pc.a2, pc.u0, NH / G, kvh * pc.u0 + cell(sl, min(c0 + k4 + j, ks1 - 1u)), lane));
       for (uint r = 0; r < R; r++) { vec4 pp = ps[r][k4 / 4]; o[r] += pp.x * v[0] + pp.y * v[1] + pp.z * v[2] + pp.w * v[3]; }
     }
     subgroupMemoryBarrierShared(); subgroupBarrier();

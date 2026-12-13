@@ -13,8 +13,8 @@ layout(local_size_x_id = 0) in;
 shared float t[HDIM];
 shared float red[HDIM / 64];
 void main() {
-  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, tr = gl_WorkGroupID.y, pos = U32(pc.a7).v[1] + tr, NH = pc.u1, NKV = pc.u2;
-  if (h >= NH + NKV) { uint kv = h - NH - NKV; kvstore(pc.a6, pc.u0, NKV, kv * pc.u0 + pos, d, F32(pc.a2).v[(tr * NKV + kv) * HDIM + d]); return; }
+  uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, tr = gl_WorkGroupID.y, pos = st_pos(tr), cl = cell(st_slot(tr), pos), NH = pc.u1, NKV = pc.u2;
+  if (h >= NH + NKV) { uint kv = h - NH - NKV; kvstore(pc.a6, pc.u0, NKV, kv * pc.u0 + cl, d, F32(pc.a2).v[(tr * NKV + kv) * HDIM + d]); return; }
   bool isq = h < NH;
   F32 src = F32(isq ? pc.a0 : pc.a1); uint idx = isq ? (tr * NH + h) * QS + d : (tr * NKV + h - NH) * HDIM + d;
   float x = src.v[idx];
@@ -36,5 +36,5 @@ void main() {
   float c = cos(ang) * pc.f1, s = sin(ang) * pc.f1, o = t[partner];
   float y = d >= NROT ? x : lo ? x * c - o * s : o * s + x * c;
   if (isq) src.v[idx] = y;
-  else kvstore(pc.a5, pc.u0, NKV, (h - NH) * pc.u0 + pos, d, y);
+  else kvstore(pc.a5, pc.u0, NKV, (h - NH) * pc.u0 + cl, d, y);
 }
