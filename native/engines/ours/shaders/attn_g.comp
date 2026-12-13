@@ -1,0 +1,75 @@
+#version 460
+#include "common.glsl"
+#include "kv.glsl"
+layout(constant_id = 0) const uint S = 16;         // position splits
+layout(constant_id = 1) const uint MAXCHUNK = 256; // max positions per split
+layout(constant_id = 2) const uint G = 8;          // query heads per KV head (<= 8)
+layout(constant_id = 3) const uint MINCH = 96;     // at least this many positions per split (short contexts: fewer splits)
+layout(constant_id = 12) const uint WIN = 0;       // sliding window: the last WIN positions only (0: all)
+layout(local_size_x = 256) in;
+// Flash-decoding part 1 for head dim KVHD = 256 or 512 (Gemma 4), workgroup = (split, KV head), y = row t (its position
+// and slot: st_pos / st_slot, so decode, verify and multi-slot passes alike). No score scale (q and k are RMS-normed).
+// Scores: LP = KVHD / 8 lanes per position, 8 dims each; weighted V: lane (c = tid / PF, r = tid % PF) takes dims 8c .. 8c+7
+// of every PF-th position. a0 = q [T][NH][KVHD], a1 = K cache, a2 = V cache, a3 = partial O [T][S][NH][KVHD],
+// a4 = partial (max, sum) [T][S][NH]; u0 = pool cells, u1 = NH, u2 = NKV.
+#ifndef KH
+#define KH 256
+#endif
+const uint LP = KH / 8, PF = 256 / LP, Q4 = KH / 4;  // KH: head dim at compile time (cluster sizes); KVHD must equal it
+shared vec4 qv[G][Q4];
+shared float sc[G][MAXCHUNK];
+shared uint ptl[(MAXCHUNK >> PGB) + 2];
+void main() {
+  uint NH = pc.u1, NKV = pc.u2;
+  uint kvh = gl_WorkGroupID.x % NKV, split = gl_WorkGroupID.x / NKV, tid = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
+  // u3: row offset (the prompt pass runs its rows in pieces)
+  uint n = st_pos(t) + (MULTI ? 0u : pc.u3) + 1, sl = st_slot(t), ps = WIN > 0 && n > WIN ? n - WIN : 0, cnt0 = n - ps;
+  uint chunk = max((cnt0 + S - 1) / S, MINCH), p0 = ps + split * chunk, p1 = min(n, p0 + chunk);
+  F32 MLb = F32(pc.a4);
+  uint hbase = (t * S + split) * NH + kvh * G;
+  if (p0 >= p1) {
+    for (uint i = tid; i < G; i += 256) { MLb.v[(hbase + i) * 2] = -1e30; MLb.v[(hbase + i) * 2 + 1] = 0.0; }
+    return;
+  }
+  const uint PM = (1u << PGB) - 1u; uint pg0 = p0 >> PGB;
+  for (uint i = tid; i <= ((p1 - 1u) >> PGB) - pg0; i += 256) ptl[i] = U32(pc.a7).v[XO + 49u + sl * NPMAX + pg0 + i];
+  for (uint i = tid; i < G * Q4; i += 256) qv[i / Q4][i % Q4] = V4(pc.a0).v[(t * NH + kvh * G + i / Q4) * Q4 + i % Q4];
+  barrier();
+  uint g = tid / LP, l = tid % LP;
+  for (uint pp = p0 & ~PM; pp < p1; pp += PM + 1u) {
+    uint lo = max(p0, pp), hi = min(p1, pp + PM + 1u), rb = kvh * pc.u0 + (ptl[(pp >> PGB) - pg0] << PGB) - pp;
+    for (uint p = lo + ((p0 + g - lo) % PF); p < hi; p += PF) {
+      vec4 k0, k1; float ks;
+      kloadf(pc.a1, pc.u0, NKV, rb + p, l, k0, k1, ks);
+      for (uint hh = 0; hh < G; hh++) {
+        float s = subgroupClusteredAdd((dot(k0, qv[hh][2 * l]) + dot(k1, qv[hh][2 * l + 1])) * ks, LP);
+        if (l == 0) sc[hh][p - p0] = s;
+      }
+    }
+  }
+  barrier();
+  uint lane = tid % 64, cnt = p1 - p0;
+  for (uint h = tid / 64; h < G; h += 4) {
+    float m = -1e30; for (uint i = lane; i < cnt; i += 64) m = max(m, sc[h][i]);
+    m = subgroupMax(m);
+    float sum = 0.0; for (uint i = lane; i < cnt; i += 64) { float e = exp(sc[h][i] - m); sc[h][i] = e; sum += e; }
+    sum = subgroupAdd(sum);
+    if (lane == 0) { MLb.v[(hbase + h) * 2] = m; MLb.v[(hbase + h) * 2 + 1] = sum; }
+  }
+  barrier();
+  uint c = tid / PF, r = tid % PF;
+  vec4 o0[G], o1[G];
+  for (uint hh = 0; hh < G; hh++) { o0[hh] = vec4(0); o1[hh] = vec4(0); }
+  for (uint pp = p0 & ~PM; pp < p1; pp += PM + 1u) {
+    uint lo = max(p0, pp), hi = min(p1, pp + PM + 1u), rb = kvh * pc.u0 + (ptl[(pp >> PGB) - pg0] << PGB) - pp;
+    for (uint p = lo + ((p0 + r - lo) % PF); p < hi; p += PF) {
+      vec4 v0, v1; float vs;
+      kloadf(pc.a2, pc.u0, NKV, rb + p, c, v0, v1, vs); uint i = p - p0;
+      for (uint hh = 0; hh < G; hh++) { float w = sc[hh][i] * vs; o0[hh] += w * v0; o1[hh] += w * v1; }
+    }
+  }
+  for (uint hh = 0; hh < G; hh++) {
+    vec4 a = subgroupClusteredAdd(o0[hh], PF), b = subgroupClusteredAdd(o1[hh], PF);
+    if (r == 0) { uint base = (hbase + hh) * Q4 + 2 * c; V4(pc.a3).v[base] = a; V4(pc.a3).v[base + 1] = b; }
+  }
+}

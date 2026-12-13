@@ -1,0 +1,18 @@
+#version 460
+#include "common.glsl"
+layout(constant_id = 0) const uint D = 1536;
+layout(local_size_x = 256) in;
+// Gemma 4 post-norm residual: row t (workgroup x) x[t] += RMSNorm(p[t]) * w, then x[t] *= f1 (f1 = 0: no scale).
+// a0 = x [T][D], a1 = p [T][D], a2 = w [D]; f0 = eps.
+shared float red[4];
+void main() {
+  uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  F32 X = F32(pc.a0 + 4ul * D * t), P = F32(pc.a1 + 4ul * D * t), W = F32(pc.a2);
+  float ss = 0.0;
+  for (uint i = tid; i < D; i += 256) { float v = P.v[i]; ss += v * v; }
+  ss = subgroupAdd(ss);
+  if (subgroupElect()) red[gl_SubgroupID] = ss;
+  barrier();
+  float sc = inversesqrt((red[0] + red[1] + red[2] + red[3]) / float(D) + pc.f0);
+  for (uint i = tid; i < D; i += 256) { float y = X.v[i] + P.v[i] * sc * W.v[i]; X.v[i] = pc.f1 != 0.0 ? y * pc.f1 : y; }
+}

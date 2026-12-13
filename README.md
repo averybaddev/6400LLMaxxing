@@ -81,14 +81,28 @@ n-gram speculation on the other models (ours only, plain -> speculative, tok/s, 
 | Llama-3.2-3B, llama-server | 53.2 | 70.4 | 100.0 |
 | Llama-3.2-3B, ours-server | **61.8** | **152.7** | **172.6** |
 
+### Gemma 4 (Q4_0 QAT, int8 KV, tok/s; llama.cpp Vulkan with q8_0 KV + flash attention)
+| | prompt 512 | decode @512 | decode @4096 | server 1 / 4 / 5 users |
+|---|---|---|---|---|
+| E2B, llama.cpp | **3354** | 62.4 | 59.4 | 61.9 / 128.4 / 135.7 |
+| E2B, ours | 3077 | **70.0** | **64.4** | **72.6 / 195.7 / 232.5** |
+| E4B, llama.cpp | 1016 | 35.0 | 33.6 | 34.4 / 75.9 |
+| E4B, ours | 1013 | **38.3** | **37.2** | **38.9 / 103.4** |
+
+Quality vs llama.cpp (same GGUF): E2B mean KL 0.001 over 84 positions and 0.0025 over 1604 (sliding window active), E4B
+0.0007, top-1 98-100%; our greedy continuations match llama.cpp's token for token (one near-tie on E2B).
+Prompts skip the work of the KV-sharing layers for all rows but the last (as llama.cpp does).
+
 ## Build
 ```
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4
 native/engines/llamacpp/build.sh   # the baseline (and libllama for ours-server's tokenizer)
 ```
-Needs the Vulkan SDK (glslc) and Mesa RADV. Supported weights: Q4_K, Q6_K, Q3_K, Q1_0, Q2_0 (GGUF); architectures qwen3,
-llama, mistral3 (head dim 128), and qwen35 (Qwen3.5 hybrid: Gated DeltaNet + gated attention, head dim 256; n-gram
-speculative decoding and int8 KV, no draft model for it yet).
+Needs the Vulkan SDK (glslc) and Mesa RADV. Supported weights: Q4_K, Q6_K, Q3_K, Q1_0, Q2_0, Q4_0 (GGUF; F16 only for Gemma 4's
+small per-layer projection, stored as Q8_0); architectures qwen3, llama, mistral3 (head dim 128), qwen35 (Qwen3.5 hybrid:
+Gated DeltaNet + gated attention, head dim 256; n-gram speculative decoding and int8 KV, no draft model for it yet), and
+gemma4 E2B / E4B (head dims 256 sliding window / 512, shared KV layers, per-layer inputs with their table in system RAM,
+soft-capped logits; no MoE 26B-A4B).
 
 ## Run
 ```

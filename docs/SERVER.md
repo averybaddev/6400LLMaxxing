@@ -32,7 +32,8 @@ template), `POST /tokenize`, `POST /detokenize`, `POST /v1/chat/completions`, `P
 Chat requests also take `tools` / `tool_choice` / `parallel_tool_calls` (tool calls parsed as llama-server does),
 `chat_template_kwargs` (e.g. `enable_thinking`) and `reasoning_effort`.
 Request fields: `messages` / `prompt`, `max_tokens` (or `max_completion_tokens`), `temperature` (0 = greedy; > 0 sampled;
-both use speculative decoding, exact for sampling), `top_p`, `top_k`, `min_p`, `seed` (defaults from the command line), `stop` (string or list), `stream`,
+both use speculative decoding, exact for sampling), `top_p`, `top_k`, `min_p`, `seed` (defaults: the command line, else the GGUF's `general.sampling.*` recommendations, else
+llama-server's 0.8 / 0.95 / 40 / 0.05, as llama-server picks them), `stop` (string or list), `stream`,
 `stream_options.include_usage`. Responses carry OpenAI `usage` plus llama.cpp-style `timings`
 (`prompt_ms`, `predicted_per_second`, `draft_n`, `draft_n_accepted`).
 

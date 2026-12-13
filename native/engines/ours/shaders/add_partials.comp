@@ -1,10 +1,10 @@
 #version 460
 #include "common.glsl"
 layout(local_size_x = 256) in;
-// x[i] += sum over s of partial[s][i]. a0 = partials, a1 = x, u0 = rows, u1 = number of slices.
+// x[i] += sum over s of partial[s][i] (u2 = 1: x[i] = the sum). a0 = partials, a1 = x, u0 = rows, u1 = number of slices.
 void main() {
   uint i = gl_GlobalInvocationID.x; if (i >= pc.u0) return;
   F32 P = F32(pc.a0), X = F32(pc.a1);
-  float t = X.v[i]; for (uint s = 0; s < pc.u1; s++) t += P.v[s * pc.u0 + i];
+  float t = pc.u2 == 1u ? 0.0 : X.v[i]; for (uint s = 0; s < pc.u1; s++) t += P.v[s * pc.u0 + i];
   X.v[i] = t;
 }

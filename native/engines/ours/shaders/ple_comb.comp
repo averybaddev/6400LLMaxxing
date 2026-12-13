@@ -1,0 +1,16 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x = 256) in;
+// Gemma 4 per-layer inputs, slice l (workgroup x) of row t (workgroup y), 256 values:
+// out = RMSNorm(proj) * w / sqrt(2) + raw, eps f0 (= eps * d: llama.cpp folds the 1/sqrt(d) projection scale into it).
+// a0 = proj (per_layer_model_proj . x0) [T][L][256], replaced by the result; a1 = proj norm weight [256];
+// a2 = raw per-layer embedding rows [T][L][256] (already * sqrt(256) / sqrt(2)); u0 = L.
+shared float red[4];
+void main() {
+  uint i = gl_LocalInvocationID.x, o = (gl_WorkGroupID.y * pc.u0 + gl_WorkGroupID.x) * 256u + i;
+  F32 P = F32(pc.a0), R = F32(pc.a2);
+  float v = P.v[o], ss = subgroupAdd(v * v);
+  if (subgroupElect()) red[gl_SubgroupID] = ss;
+  barrier();
+  P.v[o] = v * inversesqrt((red[0] + red[1] + red[2] + red[3]) / 256.0 + pc.f0) * F32(pc.a1).v[i] * 0.7071067811865476 + R.v[o];
+}

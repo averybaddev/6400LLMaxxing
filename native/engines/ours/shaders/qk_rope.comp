@@ -9,22 +9,23 @@ layout(local_size_x_id = 0) in;
 // [NH+NKV, NH+2*NKV) copy value heads into the cache.
 // a0 q, a1 k, a2 v, a3 q_norm w, a4 k_norm w, a5 K cache, a6 V cache (this layer), a8 rope frequency per pair [64];
 // Batched (prefill): row tr = workgroup y, at position state[1] + tr; q/k/v are [T][heads][128]. Decode: y = 0.
-// u0 max ctx, u1 NH, u2 NKV, u3 flags (1: NEOX pairing (i, i+64), else adjacent (2i, 2i+1); 2: QK norm); f0 eps, f1 rope magnitude scale.
+// u0 max ctx, u1 NH, u2 NKV, u3 flags (1: NEOX pairing (i, i+64), else adjacent (2i, 2i+1); 2: QK norm; 4: V RMS norm without
+// weight, Gemma 4); f0 eps, f1 rope magnitude scale.
 shared float t[HDIM];
 shared float red[HDIM / 64];
 void main() {
   uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, tr = gl_WorkGroupID.y, pos = st_pos(tr), cl = cell(st_slot(tr), pos), NH = pc.u1, NKV = pc.u2;
-  if (h >= NH + NKV) { uint kv = h - NH - NKV; kvstore(pc.a6, pc.u0, NKV, kv * pc.u0 + cl, d, F32(pc.a2).v[(tr * NKV + kv) * HDIM + d]); return; }
-  bool isq = h < NH;
-  F32 src = F32(isq ? pc.a0 : pc.a1); uint idx = isq ? (tr * NH + h) * QS + d : (tr * NKV + h - NH) * HDIM + d;
+  bool isq = h < NH, isv = h >= NH + NKV;
+  F32 src = F32(isq ? pc.a0 : isv ? pc.a2 : pc.a1); uint idx = isq ? (tr * NH + h) * QS + d : (tr * NKV + h - NH - (isv ? NKV : 0u)) * HDIM + d;
   float x = src.v[idx];
-  if ((pc.u3 & 2u) != 0u) {
+  if ((pc.u3 & (isv ? 4u : 2u)) != 0u) {
     float ss = subgroupAdd(x * x);
     if (subgroupElect()) red[gl_SubgroupID] = ss;
     barrier();
     float tot = 0.0; for (uint w = 0; w < HDIM / 64; w++) tot += red[w];
-    x *= inversesqrt(tot / float(HDIM) + pc.f0) * F32(isq ? pc.a3 : pc.a4).v[d];
+    x *= inversesqrt(tot / float(HDIM) + pc.f0) * (isv ? 1.0 : F32(isq ? pc.a3 : pc.a4).v[d]);
   }
+  if (isv) { kvstore(pc.a6, pc.u0, NKV, (h - NH - NKV) * pc.u0 + cl, d, x); return; }
   t[d] = x;
   barrier();
   bool neox = (pc.u3 & 1u) != 0u;

@@ -1,5 +1,5 @@
 set(SPV)
-foreach(s matvec_q4k matvec_q6k embed qk_rope attn_split attn_merge add_partials argmax checksum quant_rows attn_prefill attn_dec gdn_conv gdn_step)
+foreach(s matvec_q4k matvec_q6k embed qk_rope attn_split attn_merge add_partials argmax checksum quant_rows attn_prefill attn_dec gdn_conv gdn_step norm_add ple_comb softcap)
   set(out ${CMAKE_CURRENT_BINARY_DIR}/shaders/${s}.spv)
   file(GLOB inc ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.glsl)
   add_custom_command(OUTPUT ${out}
@@ -25,7 +25,7 @@ foreach(t 4 8 16 32 64)
   endforeach()
 endforeach()
 # prefill GEMM per weight type
-foreach(q q4k:4 q6k:6 q3k:3 q10:1 q20:2)
+foreach(q q4k:4 q6k:6 q3k:3 q10:1 q20:2 q40:5 q80:8)
   string(REPLACE ":" ";" qq ${q})
   list(GET qq 0 name)
   list(GET qq 1 qt)
@@ -41,9 +41,18 @@ foreach(q q4k:4 q6k:6 q3k:3 q10:1 q20:2)
     list(APPEND SPV ${out})
   endforeach()
 endforeach()
-# Q1_0 / Q2_0 matvec (int8 input only)
+# Gemma 4 decode attention, per head dim (subgroup cluster sizes are compile-time)
+foreach(kh 256 512)
+  set(out ${CMAKE_CURRENT_BINARY_DIR}/shaders/attn_g_${kh}.spv)
+  add_custom_command(OUTPUT ${out}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders
+    COMMAND glslc --target-env=vulkan1.3 -O -DKH=${kh} ${CMAKE_CURRENT_SOURCE_DIR}/shaders/attn_g.comp -o ${out}
+    DEPENDS shaders/attn_g.comp ${inc})
+  list(APPEND SPV ${out})
+endforeach()
+# Q1_0 / Q2_0 / Q4_0 / Q8_0 matvec (int8 input only)
 foreach(t 4 8 16 32 64)
-  foreach(q 1 2)
+  foreach(q 1 2 4 8)
     set(out ${CMAKE_CURRENT_BINARY_DIR}/shaders/matvec_q${q}0_t${t}.spv)
     add_custom_command(OUTPUT ${out}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders

@@ -8,7 +8,8 @@
 //   (default N x context, capped by free VRAM). Their decode steps run as one batched pass; speculation only while one runs.
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions (stream or not).
 // Sampling as llama-server: request fields temperature / top_k / top_p / min_p / seed, defaults from the command line
-// (--temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.05, llama-server's own); temperature 0: greedy. Speculative decoding in both.
+// (--temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.05, llama-server's own, or the GGUF's general.sampling.* when it has them);
+// temperature 0: greedy. Speculative decoding in both.
 // A request goes to the idle slot holding the longest prefix of its prompt (prompt cache); idle slots' caches give way when
 // the pool runs short.
 #include "httplib.h"
@@ -129,6 +130,9 @@ static size_t utf8_whole(const std::string& s) {
 static int serve(Engine& e, int argc, char** argv) {
   std::string host = "127.0.0.1", alias = e.name, draft, rformat = "deepseek"; int port = 8090; int spec = -1;
   double d_temp = 0.8, d_top_p = 0.95, d_min_p = 0.05; int d_top_k = 40; long long d_seed = -1;  // llama-server's defaults
+  // as llama-server: the model's own recommendations (GGUF general.sampling.*) replace those defaults; the command line wins
+  auto meta = [&](const char* k, double& v) { auto it = e.g.num.find(std::string("general.sampling.") + k); if (it != e.g.num.end()) v = it->second; };
+  { double tk = d_top_k; meta("temp", d_temp); meta("top_p", d_top_p); meta("min_p", d_min_p); meta("top_k", tk); d_top_k = (int)tk; }
   for (int i = 3; i + 1 < argc; i += 2) {
     std::string k = argv[i], v = argv[i + 1];
     if (k == "--host") host = v; else if (k == "--port") port = atoi(v.c_str()); else if (k == "--spec") spec = atoi(v.c_str());

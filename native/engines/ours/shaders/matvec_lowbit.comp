@@ -1,7 +1,9 @@
 #version 460
 #extension GL_EXT_integer_dot_product : require
 #include "common.glsl"
-// Q1_0 (QT 1: 128 weights per f16 scale, w = d * (bit ? 1 : -1)) and Q2_0 (QT 2: 64 per scale, w = d * (q - 1), q in 0..3)
+// Q1_0 (QT 1: 128 weights per f16 scale, w = d * (bit ? 1 : -1)) and Q2_0 (QT 2: 64 per scale, w = d * (q - 1), q in 0..3),
+// Q4_0 (QT 4: 32 per scale, w = d * (q - 8), byte j: low nibble position j, high j + 16) and Q8_0 (QT 8: 32 int8 per scale,
+// two uvec4 per block)
 // matvec on int8 input with dot4. Same launch parameters and modes as matvec_q4k.
 layout(constant_id = 0) const uint WG = 256;
 layout(constant_id = 1) const uint K = 2560;
@@ -37,6 +39,25 @@ float blk(WB b, uint p, uint col) {  // p = first position of this block in the 
   }
   return t;
 }
+#elif QT == 4 || QT == 8
+const uint BS = 32;
+struct WB { uint w[8]; };  // w[n]: positions 4n .. 4n+3 as bytes (Q4_0: 0..15, Q8_0: signed)
+WB wload(U4 Qm, uint b) {
+  WB r;
+#if QT == 4
+  uvec4 q = Qm.v[b]; for (uint n = 0; n < 4; n++) { r.w[n] = q[n] & 0x0F0F0F0Fu; r.w[4 + n] = (q[n] >> 4) & 0x0F0F0F0Fu; }
+#else
+  uvec4 q0 = Qm.v[2 * b], q1 = Qm.v[2 * b + 1]; for (uint n = 0; n < 4; n++) { r.w[n] = q0[n]; r.w[4 + n] = q1[n]; }
+#endif
+  return r;
+}
+float blk(WB b, uint p, uint col) {  // sum (q - 8) x (Q4_0), sum q x (Q8_0)
+  uint v = (col * XW + p / 4) / 4; uvec4 x0 = xq4[v], x1 = xq4[v + 1];
+  int s = 0;
+  for (uint n = 0; n < 4; n++) { s = dotPacked4x8AccSatEXT(int(b.w[n]), int(x0[n]), s); s = dotPacked4x8AccSatEXT(int(b.w[4 + n]), int(x1[n]), s); }
+  uint xb = col * XD + p / 32;
+  return xd[xb] * float(s) - (QT == 4 ? 8.0 * (xs16[2 * xb] + xs16[2 * xb + 1]) : 0.0);
+}
 #else
 const uint BS = 64;
 struct WB { uvec4 w[4]; };  // w[k][c]: positions 16c + 4k .. +3, values q in 0..3
@@ -53,6 +74,11 @@ float blk(WB b, uint p, uint col) {  // sum (q - 1) x
 }
 #endif
 
+#if QT == 4 || QT == 8
+#define WLOAD(M, b) wload(M, b)
+#else
+#define WLOAD(M, b) decb(M.v[b])
+#endif
 void main() {
   const uint slice = gl_WorkGroupID.x % KS, rb = gl_WorkGroupID.x / KS;
   const uint NB = K / BS, CH = K / KS / BS, B0 = slice * CH;
@@ -69,8 +95,8 @@ void main() {
       if (NC > 1 && NR > 1 && (!DUAL || NR <= 2)) {  // verify pass, several rows: each input slice read from LDS once serves all NR rows (and both matrices)
         WB w[NR], w2[DUAL ? NR : 1]; float dv[NR], dv2[NR];
         for (uint r = 0; r < NR; r++) {
-          uint b = min(row0 + r, pc.u0 - 1u) * NB + B0 + c; w[r] = decb(Q.v[b]); dv[r] = float(Dd.v[b]);
-          if (DUAL) { w2[r] = decb(Q2.v[b]); dv2[r] = float(D2.v[b]); }
+          uint b = min(row0 + r, pc.u0 - 1u) * NB + B0 + c; w[r] = WLOAD(Q, b); dv[r] = float(Dd.v[b]);
+          if (DUAL) { w2[r] = WLOAD(Q2, b); dv2[r] = float(D2.v[b]); }
         }
         for (uint col = 0; col < CPG; col++) {
           float t[NR], t2[NR]; for (uint r = 0; r < NR; r++) { t[r] = 0.0; t2[r] = 0.0; }
@@ -89,6 +115,8 @@ void main() {
               }
             }
           }
+#elif QT == 4 || QT == 8
+          for (uint r = 0; r < NR; r++) { t[r] = blk(w[r], c * BS, col); if (DUAL) t2[r] = blk(w2[r], c * BS, col); }
 #else
           for (uint cc = 0; cc < 4; cc++) {  // Q2_0: 16 positions per step, sum (q - 1) x
             uint pp = c * BS + 16 * cc; uvec4 xv = xq4[(col * XW + pp / 4) / 4];
@@ -106,8 +134,8 @@ void main() {
       }
       for (uint r = 0; r < NR; r++) {
         uint b = min(row0 + r, pc.u0 - 1u) * NB + B0 + c;
-        WB w = decb(Q.v[b]), w2; float dv = float(Dd.v[b]), dv2;
-        if (DUAL) { w2 = decb(Q2.v[b]); dv2 = float(D2.v[b]); }
+        WB w = WLOAD(Q, b), w2; float dv = float(Dd.v[b]), dv2;
+        if (DUAL) { w2 = WLOAD(Q2, b); dv2 = float(D2.v[b]); }
         for (uint col = 0; col < CPG; col++) {
           acc[r * CPG + col] += dv * blk(w, c * BS, col);
           if (DUAL) acc2[r * CPG + col] += dv2 * blk(w2, c * BS, col);

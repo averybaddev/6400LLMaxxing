@@ -10,6 +10,7 @@ vec2 scale_min(uvec4 h, uint s) {
   return vec2((byte_at(h, s + 4) & 0xFu) | ((byte_at(h, s - 4) >> 6) << 4), (byte_at(h, s + 4) >> 4) | ((byte_at(h, s) >> 6) << 4));
 }
 void main() {
+  float SC = pc.f1 != 0.0 ? pc.f1 : 1.0;  // f1: scale (Gemma: sqrt(d))
   U4 Q = U4(pc.a0), S = U4(pc.a1); F16 Dd = F16(pc.a2); F32 X = F32(pc.a3);
   // u0 = 1 (prefill): row t = workgroup x takes the token at position state[1] + t and writes x row t
   U32 St = U32(pc.a7); uint row = MULTI ? St.v[XO + 1u + 3u * gl_WorkGroupID.x] : pc.u0 == 1u ? St.v[2 + St.v[1] + gl_WorkGroupID.x] : St.v[0];
@@ -42,4 +43,5 @@ void main() {
       X.v[e] = dm.x * sm.x * float(q) - dm.y * sm.y;
     }
   }
+  if (SC != 1.0) for (uint e = gl_LocalInvocationID.x; e < D; e += 256) X.v[e] *= SC;  // this thread's own values
 }

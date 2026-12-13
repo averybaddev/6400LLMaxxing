@@ -3,7 +3,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #include "common.glsl"
 // Prefill GEMM: out[t][row] (+)= sum_k W[row][k] x[t][k], weights in our repacked GGUF formats, x int8 from quant_rows.
-// QT (compile-time): 4 Q4_K, 6 Q6_K, 3 Q3_K, 1 Q1_0, 2 Q2_0. A workgroup computes a BM x BN tile, stepping K by 128: it unpacks the
+// QT (compile-time): 4 Q4_K, 6 Q6_K, 3 Q3_K, 1 Q1_0, 2 Q2_0, 5 Q4_0, 8 Q8_0. A workgroup computes a BM x BN tile, stepping K by 128: it unpacks the
 // weight tile to int8 bytes in LDS (Q6_K as q - 32, Q1_0 as +-1, Q2_0 as q - 1: signed; Q4_K as unsigned nibbles with its
 // min term taken from the activation sums), then every thread does 4 x 4 outputs with dot4. K step 128 keeps LDS near 20 KB (several workgroups per CU).
 // a0/a1/a2 = weight streams (as the matvec kernels), a3 = x int8 [T][K], a4 = x scale [T][K/32], a5 = x scale*sum [T][K/32],
@@ -63,6 +63,8 @@ struct WF {
   uvec4 src[NWI], c[NWI], sc[NWI]; float d[NWI];
 #elif QT == 3
   uvec4 hm[NWI], qs[NWI], h[NWI];
+#elif QT == 5 || QT == 8
+  uvec4 q[NWI], q2[NWI]; float d[NWI];
 #else
   uint u[NWI]; float d[NWI];
 #endif
@@ -82,6 +84,15 @@ WF fetch_w(uint m0, uint st) {
     // item (r, u, sel): unit u (hmask + the qs of half st % 2), groups j = sel, sel + 2
     const uint NB = K / 256; uint r = e / 4, u = (e >> 1) & 1, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + st / 2, qi = (blk * 2 + u) * 3;
     f.hm[t] = U4(pc.a0).v[qi]; f.qs[t] = U4(pc.a0).v[qi + 1 + st % 2]; f.h[t] = U4(pc.a1).v[blk];
+#elif QT == 5 || QT == 8
+    // item (r, c): block c (32 positions) of this step
+    const uint NB = K / 32; uint r = e / 4, c = e % 4, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + 4 * st + c;
+#if QT == 5
+    f.q[t] = U4(pc.a0).v[blk];
+#else
+    f.q[t] = U4(pc.a0).v[2 * blk]; f.q2[t] = U4(pc.a0).v[2 * blk + 1];
+#endif
+    f.d[t] = float(F16(pc.a1).v[blk]);
 #elif QT == 1
     const uint NB = K / 128; uint r = e / 4, c = e % 4, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + st;
     f.u[t] = U4(pc.a0).v[blk][c]; f.d[t] = float(F16(pc.a1).v[blk]);
@@ -121,6 +132,14 @@ void store_w(WF f, uint st) {
       wst(r, 2 * j + u, (q + 0x7C7C7C7Cu) ^ 0x80808080u);  // q - 4 as int8 per byte, no carries
       Wsf[r][2 * j + u] = d * scale3(f.h[t], 8 * n + 2 * j + u);
     }
+#elif QT == 5
+    uint r = e / 4, c = e % 4;  // low nibbles = positions 0..15, high = 16..31; q - 8 as int8 per byte, no carries
+    wst(r, 2 * c, ((f.q[t] & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u); wst(r, 2 * c + 1, (((f.q[t] >> 4) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+    Wsc[r][c] = f.d[t];
+#elif QT == 8
+    uint r = e / 4, c = e % 4;
+    wst(r, 2 * c, f.q[t]); wst(r, 2 * c + 1, f.q2[t]);
+    Wsc[r][c] = f.d[t];
 #elif QT == 1
     uint r = e / 4, c = e % 4, bits = f.u[t], o[8];
     for (uint n = 0; n < 8; n++) o[n] = ~((((bits >> (4 * n)) & 0xFu) * 0x00204081u & 0x01010101u) * 0xFEu);  // bit ? +1 : -1
