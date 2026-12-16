@@ -6,6 +6,7 @@ layout(constant_id = 1) const uint MAXCHUNK = 256; // max positions per split
 layout(constant_id = 2) const uint G = 8;          // query heads per KV head (<= 8)
 layout(constant_id = 3) const uint MINCH = 96;     // at least this many positions per split (short contexts: fewer splits)
 layout(constant_id = 12) const uint WIN = 0;       // sliding window: the last WIN positions only (0: all)
+layout(constant_id = 13) const bool NOSELF = false; // keys before the query's position only (MTP drafter: the target has no K/V there yet)
 layout(local_size_x = 256) in;
 // Flash-decoding part 1 for head dim KVHD = 256 or 512 (Gemma 4), workgroup = (split, KV head), y = row t (its position
 // and slot: st_pos / st_slot, so decode, verify and multi-slot passes alike). No score scale (q and k are RMS-normed).
@@ -23,7 +24,7 @@ void main() {
   uint NH = pc.u1, NKV = pc.u2;
   uint kvh = gl_WorkGroupID.x % NKV, split = gl_WorkGroupID.x / NKV, tid = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
   // u3: row offset (the prompt pass runs its rows in pieces)
-  uint n = st_pos(t) + (MULTI ? 0u : pc.u3) + 1, sl = st_slot(t), ps = WIN > 0 && n > WIN ? n - WIN : 0, cnt0 = n - ps;
+  uint nq = st_pos(t) + (MULTI ? 0u : pc.u3) + 1, sl = st_slot(t), ps = WIN > 0 && nq > WIN ? nq - WIN : 0, n = NOSELF ? nq - 1u : nq, cnt0 = n - ps;
   uint chunk = max((cnt0 + S - 1) / S, MINCH), p0 = ps + split * chunk, p1 = min(n, p0 + chunk);
   F32 MLb = F32(pc.a4);
   uint hbase = (t * S + split) * NH + kvh * G;

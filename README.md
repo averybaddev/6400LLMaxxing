@@ -120,6 +120,18 @@ Quality vs llama.cpp (same GGUF): E2B mean KL 0.001 over 84 positions and 0.0025
 0.0007, top-1 98-100%; our greedy continuations match llama.cpp's token for token (one near-tie on E2B).
 Prompts skip the work of the KV-sharing layers for all rows but the last (as llama.cpp does).
 
+**MTP drafting** (server `--mtp <drafter.gguf>`, Gemma 4's own drafter; greedy chat answers, 400 tokens, one user, tok/s):
+
+| | code edit | summarize | story |
+|---|---|---|---|
+| E2B, llama.cpp plain / with MTP (`--spec-draft-n-max 2`, its best) | 60 / 89 | 61 / 107 | 61 / 81 |
+| **E2B, ours plain / with MTP** | 66 / **129** | 68 / **200** | 68 / **127** |
+| E4B, ours plain / with MTP | 37 / 98-122 | 38 / 87-111 | 38 / 60-63 |
+
+Sampled (temperature 1): E2B 60 -> 124 / 139 / 102. The drafter reads the target's KV cache; its drafts match llama.cpp's
+token for token where both engines have the same text, and every emitted token is the target's own pick
+(`ours tfcheck`: mismatches only at near-ties, as with n-gram drafts).
+
 ### Phi-4 mini (Q4_K_M, int8 KV, tok/s; llama.cpp Vulkan with q8_0 KV + flash attention)
 | | prompt 512 | decode @512 | decode @4096 | server 1 / 4 users |
 |---|---|---|---|---|

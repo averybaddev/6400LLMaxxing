@@ -171,6 +171,17 @@ struct Engine {
   bool allrows = false;  // prompt passes keep every row's output (check / kld read them all)
   bool gemma = false; uint32_t PLD = 0, SWA = 0, HDS = 0; float softcap = 0; Mat ple, plproj; uint64_t plnorm = 0, rope_s = 0;
   std::vector<float> rope_sw; uint64_t PPLR = 0, PPLE = 0, PT = 0, PGT = 0;
+  // MTP drafter (Gemma 4 assistant GGUF, load_mtp): a few narrow layers that attend the target's own KV cache (its last SWA
+  // and full layers'), fed the target's token embedding and final-norm hidden state; k greedy tokens, all at one position.
+  struct MtL { Mat q, o, gate, up, down; uint64_t attn_norm = 0, q_norm = 0, post_attn = 0, ffn_norm = 0, post_ffn = 0; float oscale = 1; bool swa = false; uint32_t hd = 0; };
+  struct Mtp {
+    bool on = false; uint32_t D = 0, NH = 0, NKV = 0, F = 0; std::vector<MtL> L; Mat pre, post, head; uint64_t out_norm = 0, rope_a = 0, rope_s = 0;
+    Buf w{}, act{}, tok{}; uint64_t XH = 0, X = 0, Q = 0, ATT = 0, T = 0, G = 0, U = 0, LOG = 0;
+    std::map<uint32_t, VkCommandBuffer> cbs; VkCommandBuffer setup = VK_NULL_HANDLE;
+  } mt;
+  // PHN: the target's final-norm rows of its last pass ([VMAX][D], MTP only). npass counts passes that write it; slot s's
+  // rows are current while hpass[s] == npass, its last token's row is hrow[s] (-1: unknown, a verify pass).
+  uint64_t PHN = 0, npass = 0; std::vector<uint64_t> hpass; std::vector<int32_t> hrow;
   bool hybrid = false; uint32_t NROT = 0, NKH = 0, NVH = 0, KD = 0, VD = 0, CD = 0, NATT = 0, NLIN = 0;
   Buf ssm{}, convst{}; uint64_t lqkv = 0, lconv = 0, lz = 0, lba = 0, lout = 0;
   Gguf g; Buf weights, kv, act, host, rb; uint32_t maxctx; std::string name;
@@ -487,7 +498,7 @@ struct Engine {
     XO = maxctx + 8 + VMAX; host = alloc(NV * 4 + (size_t)(XO + 49 + NSLOT * NPMAX) * 4, BAR);
     logits_a = host.addr; logits = (float*)host.map; state_a = host.addr + NV * 4; state = (uint32_t*)(host.map + NV * 4);
     vout_a = state_a + (maxctx + 8) * 4; vout = state + maxctx + 8;  // verify: argmax per row
-    spg.assign(NSLOT, {}); ptdirty.assign(NSLOT, false); freep.clear();
+    spg.assign(NSLOT, {}); ptdirty.assign(NSLOT, false); freep.clear(); hpass.assign(NSLOT, ~0ull); hrow.assign(NSLOT, -1);
     for (uint32_t p = NPAGES; p-- > 0;) freep.push_back(p);
     if (NSLOT == 1) reserve(0, maxctx);  // the tools: one sequence, pages in order
     memset(state, 0, (size_t)(XO + 49 + NSLOT * NPMAX) * 4);  // nothing has run on the GPU yet: CPU writes are safe here
@@ -581,6 +592,13 @@ struct Engine {
     P["embed_m"] = pipe("embed", {D, 1}, pgc(true)); P["embed_ple_m"] = pipe("embed", {NL * PLD, 1}, pgc(true));
     P["norm_add"] = pipe("norm_add", {D}); P["ple_comb"] = pipe("ple_comb", {}); P["softcap"] = pipe("softcap", {});
     P["add_partials"] = pipe("add_partials", {}); P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
+    if (mt.on) {  // the drafter: its own query-head grouping, keys before the query's position only
+      for (int sw = 0; sw < 2; sw++)
+        P[std::string("mattn_g_") + (sw ? "s" : "f")] = pipe("attn_g_" + std::to_string(sw ? HDS : HD), {SPLITS, std::max(maxctx / SPLITS, mc), mt.NH / mt.NKV, mc, 0, 0, 0, 0, 0, kv8, 0, sw ? HDS : HD, sw ? SWA : 0u, 1u}, pgc());
+      P["mnorm_add"] = pipe("norm_add", {mt.D});
+      auto use = [&](const Mat& m) { std::string k = key(m.type, m.K, 0); if (!cfg.count(k)) cfg[k] = Cfg{16, 1, 256}; };
+      use(mt.pre); use(mt.post); use(mt.head); for (auto& y : mt.L) { use(y.q); use(y.o); use(y.gate); use(y.up); use(y.down); }
+    }
   }
   static const char* ty(uint32_t type) { return type == GGML_Q5_K ? "q5k" : type == GGML_Q4_0 ? "q40" : type == GGML_Q8_0 ? "q80" : type == GGML_Q6_K ? "q6k" : type == GGML_Q3_K ? "q3k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k"; }
   static std::string key(uint32_t type, uint32_t K, int mode) {
@@ -686,7 +704,7 @@ struct Engine {
     mvb(plproj, 0, PPLE, T); barrier();
     PC pl{}; pl.a[0] = PPLE; pl.a[1] = plnorm; pl.a[2] = PPLR; pl.u0 = NL; pl.f0 = eps * D; dispatch("ple_comb", NL, pl, T); barrier();
     for (uint32_t l = 0; l < NL; l++) gemma_layer(l, T, mx, PX, PPLE);
-    quant(D, 1, PX, out_norm, T, true); barrier();
+    quant(D, 1, PX, out_norm, T, true, 0, PHN); barrier();
     const uint64_t lo = mode ? PLOG : logits_a;
     mvb(head, 0, lo, T); barrier();
     if (softcap > 0) { PC sc{}; sc.a[0] = lo; sc.u0 = T * NV; sc.f0 = softcap; dispatch("softcap", (T * NV + 255) / 256, sc); barrier(); }
@@ -743,7 +761,9 @@ struct Engine {
     VkSubmitInfo s{VK_STRUCTURE_TYPE_SUBMIT_INFO}; s.commandBufferCount = 1; s.pCommandBuffers = &cb;
     for (uint32_t i = 0; i < n; i++) VK(vkQueueSubmit(queue, 1, &s, VK_NULL_HANDLE));
     VK(vkQueueWaitIdle(queue));
+    passed(cur_slot, 0);
   }
+  void passed(uint32_t s, int32_t row) { npass++; hpass[s] = npass; hrow[s] = row; }  // a pass wrote PHN (see hrow)
   // Sets the input token and position through the GPU, never by CPU writes into memory the GPU also writes: a CPU write
   // can be shadowed by a stale GPU L2 line from the previous step's argmax (seen as rare nondeterminism and NaN chunks).
   VkCommandPool spool = VK_NULL_HANDLE; VkCommandBuffer scb;
@@ -805,9 +825,9 @@ struct Engine {
   }
   static std::string gk(const Mat& m, bool add) { return std::string("gemm_") + ty(m.type) + std::to_string(m.K) + (add ? "a" : "w"); }
   static std::string qk(uint32_t K, uint32_t mode) { return "quant" + std::to_string(K) + "_" + std::to_string(mode); }
-  void quant(uint32_t K, uint32_t mode, uint64_t in, uint64_t b, uint32_t T, bool s16 = false, uint32_t bstride = 0) {  // s16: also per-16 sums (T <= VMAX)
+  void quant(uint32_t K, uint32_t mode, uint64_t in, uint64_t b, uint32_t T, bool s16 = false, uint32_t bstride = 0, uint64_t fout = 0) {  // s16: also per-16 sums (T <= VMAX); fout: also the float rows
     if (!P.count(qk(K, mode))) P[qk(K, mode)] = pipe("quant_rows", {K, mode});
-    PC p{}; p.a[0] = in; p.a[1] = b; p.a[2] = PQ8; p.a[3] = PD8; p.a[4] = PS8; p.a[5] = s16 ? PS16 : 0; p.u0 = bstride; p.f0 = eps; dispatch(qk(K, mode), T, p);
+    PC p{}; p.a[0] = in; p.a[1] = b; p.a[2] = PQ8; p.a[3] = PD8; p.a[4] = PS8; p.a[5] = s16 ? PS16 : 0; p.a[6] = fout; p.u0 = bstride; p.f0 = eps; dispatch(qk(K, mode), T, p);
   }
   void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo) {
     if (!P.count(gk(m, add))) P[gk(m, add)] = pipe(std::string("gemm_") + ty(m.type) + "_" + std::to_string(gtm) + "x" + std::to_string(gtn), {m.K, (uint32_t)add});
@@ -917,7 +937,7 @@ struct Engine {
   // One prompt piece as the generator runs it (GPU idle after). emb: the rows' input embeddings instead of tokens ([T][D]
   // floats, an image's encoder output; Gemma 4 only).
   void prefill_chunk(const int32_t* toks, uint32_t T, uint32_t p0, bool last, const float* emb = nullptr) {
-    if (gemma) { pf_init(); prefill_gemma_ub(toks, T, p0, last, emb); VK(vkQueueWaitIdle(queue)); pci = 0; return; }
+    if (gemma) { pf_init(); prefill_gemma_ub(toks, T, p0, last, emb); VK(vkQueueWaitIdle(queue)); pci = 0; if (last) passed(cur_slot, 0); return; }
     if (emb) die("embedding input: Gemma 4 only");
     pf_init(); prefill_ub(toks, T, p0, last); VK(vkQueueWaitIdle(queue)); pci = 0;
   }
@@ -977,7 +997,7 @@ struct Engine {
     if (last) pf_run([&] {
       uint32_t pl = p0 + T - 1; set_state(&pl, 1, 1);  // argmax records the next token at p0 + T and advances pos
       for (uint32_t l = lend; l < NL; l++) gemma_layer(l, 1, "", PX + (uint64_t)(T - 1) * D * 4, PPLE + (uint64_t)(T - 1) * NL * PLD * 4);
-      quant(D, 1, PX + (uint64_t)(T - 1) * D * 4, out_norm, 1, true); barrier();
+      quant(D, 1, PX + (uint64_t)(T - 1) * D * 4, out_norm, 1, true, 0, PHN); barrier();
       mvb(head, 0, logits_a, 1); barrier();
       if (softcap > 0) { PC sc{}; sc.a[0] = logits_a; sc.u0 = NV; sc.f0 = softcap; dispatch("softcap", (NV + 255) / 256, sc); barrier(); }
       PC am{}; am.a[0] = logits_a; am.u0 = NV; dispatch("argmax", 1, am); barrier();
@@ -987,7 +1007,7 @@ struct Engine {
     if (gemma) {
       pf_init();
       for (uint32_t c = 0; c < n; c += UB) prefill_gemma_ub(toks + c, std::min(UB, n - c), p0 + c, last && c + UB >= n);
-      VK(vkQueueWaitIdle(queue)); pci = 0;
+      VK(vkQueueWaitIdle(queue)); pci = 0; if (last) passed(cur_slot, 0);
       return;
     }
     pf_init();
@@ -1145,6 +1165,7 @@ struct Engine {
     VkCommandBuffer both[2] = {cb, c}; std::swap(cb, scb_v);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 2; si.pCommandBuffers = both;
     VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
+    passed(cur_slot, -1);
     return vout;
   }
   VkCommandPool vpool = VK_NULL_HANDLE; VkCommandBuffer scb_v = VK_NULL_HANDLE, mpost = VK_NULL_HANDLE;
@@ -1180,7 +1201,129 @@ struct Engine {
     VkCommandBuffer all[3] = {scb_v, c, mpost};
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 3; si.pCommandBuffers = all;
     VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
+    npass++; for (uint32_t t = 0; t < T; t++) { hpass[rows[3 * t + 2]] = npass; hrow[rows[3 * t + 2]] = t; }
     return vout;
+  }
+  // ---- MTP drafting (Gemma 4 assistant) ----
+  // Loads the drafter's weights into their own buffer (before pipelines()); its K/V come from the target's cache.
+  void load_mtp(const char* path) {
+    if (!gemma) die("--mtp: Gemma 4 targets only (the drafter reads the target's KV cache)");
+    Gguf g2; g2.open(path); std::swap(g, g2);
+    if (g.strs["general.architecture"] != "gemma4-assistant") die("--mtp: not a gemma4-assistant GGUF");
+    auto key = [&](const char* k) { return std::string("gemma4-assistant.") + k; };
+    mt.D = g.getn(key("embedding_length")); mt.NH = g.getn(key("attention.head_count")); mt.NKV = g.getn(key("attention.head_count_kv")); mt.F = g.getn(key("feed_forward_length"));
+    const uint32_t nl = g.getn(key("block_count")); const auto pat = g.arr[key("attention.sliding_window_pattern")];
+    if (g.getn(key("embedding_length_out")) != D || g.get("token_embd.weight").ne[1] != NV || g.getn(key("attention.key_length")) != HD ||
+        g.getn(key("attention.key_length_swa")) != HDS || mt.NKV != NKV || mt.NH % mt.NKV || mt.NH / mt.NKV > 8 || pat.size() != nl ||
+        g.getn(key("attention.sliding_window")) != SWA || mt.D % 256 || mt.F % 256)
+      die("--mtp: the drafter does not match the target model");
+    if (NL < 2 || !L[NL - 2].swa || L[NL - 1].swa) die("--mtp: the target's last two layers must be sliding-window, then full");
+    // RoPE as the target's: full layers base^(-2i/HD) / the drafter's rope_freqs, SWA layers base_swa^(-2i/HDS)
+    const float base = g.getn(key("rope.freq_base"), 1e6), bs = g.getn(key("rope.freq_base_swa"), 1e4);
+    const float* fr = g.has("rope_freqs.weight") ? (const float*)g.ptr(g.get("rope_freqs.weight")) : nullptr;
+    std::vector<float> rf(HD / 2), rs(HDS / 2);
+    for (uint32_t i = 0; i < HD / 2; i++) rf[i] = powf(base, -2.0f * i / HD) / (fr ? fr[i] : 1.0f);
+    for (uint32_t i = 0; i < HDS / 2; i++) rs[i] = powf(bs, -2.0f * i / HDS);
+    Buf w0 = weights; const size_t u0 = used, s0 = sused;
+    auto build = [&] {  // pass 1 (weights.map == nullptr) counts bytes, pass 2 writes (as build())
+      used = 0; sused = 0; mt.L.assign(nl, MtL{});
+      mt.head = mat("token_embd.weight", mt.D, NV); mt.out_norm = f32("output_norm.weight", mt.D);
+      mt.pre = mat("nextn.pre_projection.weight", 2 * D, mt.D); mt.post = mat("nextn.post_projection.weight", mt.D, D);
+      mt.rope_a = floats(rf); mt.rope_s = floats(rs);
+      for (uint32_t l = 0; l < nl; l++) {
+        std::string b = "blk." + std::to_string(l) + "."; MtL& y = mt.L[l];
+        y.swa = pat[l] != 0; y.hd = y.swa ? HDS : HD;
+        y.q = mat(b + "attn_q.weight", mt.D, mt.NH * y.hd); y.o = mat(b + "attn_output.weight", mt.NH * y.hd, mt.D); y.q_norm = f32(b + "attn_q_norm.weight", y.hd);
+        y.gate = mat(b + "ffn_gate.weight", mt.D, mt.F); y.up = mat(b + "ffn_up.weight", mt.D, mt.F); y.down = mat(b + "ffn_down.weight", mt.F, mt.D);
+        y.attn_norm = f32(b + "attn_norm.weight", mt.D); y.post_attn = f32(b + "post_attention_norm.weight", mt.D);
+        y.ffn_norm = f32(b + "ffn_norm.weight", mt.D); y.post_ffn = f32(b + "post_ffw_norm.weight", mt.D);
+        y.oscale = g.has(b + "layer_output_scale.weight") ? f32s(b + "layer_output_scale.weight") : 1.0f;
+      }
+    };
+    weights.map = nullptr; weights.addr = 0; build();
+    mt.w = alloc(used, BAR); weights = mt.w; build();
+    weights = w0; used = u0; sused = s0;
+    munmap(g.map, g.size); std::swap(g, g2);
+    size_t n = 0; auto sz = [&](size_t f) { size_t o = n; n += (f * 4 + 255) / 256 * 256; return o; };
+    const size_t oH = sz((size_t)VMAX * D), oXH = sz(2 * D), oX = sz(mt.D), oQ = sz(mt.NH * HD), oA = sz(mt.NH * HD), oT = sz(mt.D), oG = sz(mt.F), oU = sz(mt.F), oL = sz(NV);
+    mt.act = alloc(n, DEV); const uint64_t b = mt.act.addr;
+    PHN = b + oH; mt.XH = b + oXH; mt.X = b + oX; mt.Q = b + oQ; mt.ATT = b + oA; mt.T = b + oT; mt.G = b + oG; mt.U = b + oU; mt.LOG = b + oL;
+    mt.tok = alloc(256, BAR); mt.on = true;
+    fprintf(stderr, "MTP drafter: %u layers, d %u, heads %u/%u, ffn %u, %.1f MiB\n", nl, mt.D, mt.NH, mt.NKV, mt.F, mt.w.size / 1048576.0);
+  }
+  // k draft steps as one pre-recorded pass. Step i: x = [embedding(tok[i]) * sqrt(D), h] -> pre-projection -> layers (query
+  // at the draft position, keys before it) -> final norm -> tok[i + 1] = argmax(head), h = post-projection (the next step's).
+  VkCommandBuffer mtp_cb(uint32_t k) {
+    if (mt.cbs.count(k)) return mt.cbs[k];
+    pf_init();
+    VkCommandBuffer c; VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    VK(vkAllocateCommandBuffers(dev, &ai, &c));
+    std::swap(cb, c); VkQueryPool q0 = qp; qp = VK_NULL_HANDLE; stage.clear(); cur.clear();
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+    VK(vkBeginCommandBuffer(cb, &bi));
+    barrier();
+    auto nadd = [&](uint64_t p, uint64_t w, float scale) { PC n{}; n.a[0] = mt.X; n.a[1] = p; n.a[2] = w; n.f0 = eps; n.f1 = scale; dispatch("mnorm_add", 1, n); };
+    for (uint32_t i = 0; i < k; i++) {
+      PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = mt.XH; e.a[4] = mt.tok.addr + 4 * i; e.u0 = 2; e.f1 = sqrtf((float)D);
+      dispatch("embed", 1, e); barrier();
+      quant(2 * D, 0, mt.XH, 0, 1, true); barrier();
+      mvb(mt.pre, 0, mt.X, 1); barrier();
+      for (const MtL& y : mt.L) {
+        const Layer& src = L[y.swa ? NL - 2 : NL - 1]; const std::string h = y.swa ? "s" : "f";
+        quant(mt.D, 1, mt.X, y.attn_norm, 1, true); barrier();
+        mvb(y.q, 0, mt.Q, 1); barrier();
+        PC r{}; r.a[0] = mt.Q; r.a[3] = y.q_norm; r.a[5] = src.kk; r.a[6] = src.vv; r.a[8] = y.swa ? mt.rope_s : mt.rope_a;
+        r.u0 = NCELL; r.u1 = mt.NH; r.u2 = mt.NKV; r.u3 = 1 | 2; r.f0 = eps; r.f1 = 1.0f;
+        dispatch("qk_rope_" + h, mt.NH, r, 1); barrier();  // queries only
+        PC a{}; a.a[0] = mt.Q; a.a[1] = src.kk; a.a[2] = src.vv; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = mt.ATT; a.u0 = NCELL; a.u1 = mt.NH; a.u2 = mt.NKV;
+        dispatch("mattn_g_" + h, mt.NKV * SPLITS, a, 1); barrier();
+        dispatch("attn_merge_" + h, mt.NH, a, 1); barrier();
+        quant(mt.NH * y.hd, 0, mt.ATT, 0, 1, true); barrier();
+        mvb(y.o, 0, mt.T, 1); barrier();
+        nadd(mt.T, y.post_attn, 0); barrier();
+        quant(mt.D, 1, mt.X, y.ffn_norm, 1, true); barrier();
+        mvb(y.gate, 0, mt.G, 1); mvb(y.up, 0, mt.U, 1); barrier();
+        quant(mt.F, 3, mt.G, mt.U, 1, true); barrier();  // gelu(gate) * up
+        mvb(y.down, 0, mt.T, 1); barrier();
+        nadd(mt.T, y.post_ffn, y.oscale); barrier();  // x = (x + RMSNorm(ffn) * w) * layer scale
+      }
+      quant(mt.D, 1, mt.X, mt.out_norm, 1, true); barrier();
+      mvb(mt.head, 0, mt.LOG, 1); mvb(mt.post, 0, mt.XH + (uint64_t)D * 4, 1); barrier();
+      PC am{}; am.a[0] = mt.LOG; am.a[1] = mt.tok.addr + 4 * (i + 1); am.u0 = NV; am.u1 = 1; dispatch("argmax", 1, am, 1); barrier();
+    }
+    VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
+    VK(vkEndCommandBuffer(cb));
+    std::swap(cb, c); qp = q0; stage.clear(); cur.clear();
+    return mt.cbs[k] = c;
+  }
+  // k draft tokens after tok (at position pos; the target's KV holds positions < pos), from the hidden row `row` of the
+  // target's last pass (PHN). The target's state words: pos only (every pass sets its own).
+  void draft_mtp(int32_t tok, uint32_t pos, uint32_t row, uint32_t k, std::vector<int32_t>& out) {
+    VkCommandBuffer c = mtp_cb(k);
+    if (!mt.setup) {
+      VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+      VkCommandPool mp; VK(vkCreateCommandPool(dev, &ci, nullptr, &mp));
+      VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, mp, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+      VK(vkAllocateCommandBuffers(dev, &ai, &mt.setup));
+    }
+    VkCommandBuffer sc = mt.setup;
+    VK(vkResetCommandBuffer(sc, 0));
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK(vkBeginCommandBuffer(sc, &bi));
+    VkMemoryBarrier wb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT};
+    vkCmdPipelineBarrier(sc, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &wb, 0, nullptr, 0, nullptr);
+    vkCmdUpdateBuffer(sc, host.b, state_a - host.addr + 4, 4, &pos); put_slot(sc, false);
+    vkCmdUpdateBuffer(sc, mt.tok.b, 0, 4, &tok);
+    VkBufferCopy bc{PHN - mt.act.addr + (VkDeviceSize)row * D * 4, mt.XH - mt.act.addr + (VkDeviceSize)D * 4, (VkDeviceSize)D * 4};
+    vkCmdCopyBuffer(sc, mt.act.b, mt.act.b, 1, &bc);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    vkCmdPipelineBarrier(sc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    VK(vkEndCommandBuffer(sc));
+    VkCommandBuffer both[2] = {sc, c};
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 2; si.pCommandBuffers = both;
+    VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
+    const uint32_t* t = (const uint32_t*)mt.tok.map; out.assign(t + 1, t + 1 + k);
   }
   const float* slot_logits(uint32_t s) const { return (const float*)(pfl.map + slot_rows(s)); }
   // Qwen3.5 after a verify pass: replay the first n rows (the accepted tokens) of every DeltaNet layer into its state,
@@ -1419,7 +1562,8 @@ struct Generator {
   std::vector<int32_t> h;  // tokens; KV of positions < kvn is valid (h[kvn] is the next token to run, if any)
   uint32_t kvn = 0, dpos = 0;  // dpos: draft model's valid KV positions
   bool lazy_draft = false;
-  double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VMAX + 1] = {0}, dcost = 0;
+  double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VMAX + 1] = {0}, dcost = 0, mcost = 0;  // src 5: MTP drafter
+  uint32_t mmax = getenv("OURS_MTP_N") ? atoi(getenv("OURS_MTP_N")) : 4;  // MTP draft tokens at most (all drafted at one position)
   struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; bool oom = false; };
   Sched* S; std::unique_ptr<Sched> own; uint32_t slot = 0;
   // Live view of the running generation (server: timings on every chunk, prompt progress). live / pt0 / dt0 are written
@@ -1487,7 +1631,9 @@ struct Generator {
       double t1 = now(); e.feed(tok, pos); cost[1] = now() - t1;
       for (uint32_t T = 2; T <= kmax + 1; T++) { t1 = now(); e.verify(cal.data(), T, pos); cost[T] = now() - t1; }
       if (dm) { t1 = now(); dm->feed(tok, pos); dm->steps(3); dcost = (now() - t1) / 4; }
+      if (e.mt.on) { std::vector<int32_t> dd; e.feed(tok, pos); t1 = now(); e.draft_mtp(tok, pos + 1, 0, 2, dd); mcost = (now() - t1) / 2; }
     }
+    e.hrow[slot] = -1;  // these passes ran tok itself: no hidden row for drafting after it
   }
   // Generates up to n tokens after prompt; emit(token) gets each one (false: stop after it). Greedy, or sampled with sp.
   // Sampled speculation: drafts are deterministic proposals (n-gram match, draft model's greedy pick), so draft token x
@@ -1557,7 +1703,13 @@ struct Generator {
       double rn = 0, rd = 0; uint32_t kn = 0, kd = 0;
       if (alone && (spec == 1 || spec == 3)) { src = lookup(d, avail); if (src) { kn = pick(src, d.size(), 0, &rn); if (!kn) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } } }
       if (alone && dm) { kd = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02), &rd); if (!kd) alpha[1] += (0.7 - alpha[1]) * 0.03; }
-      if (src && (!kd || rn >= rd)) d.resize(kn);
+      // MTP: needs the target's hidden row of this token (its last pass ran this slot)
+      double rm = 0; uint32_t km = 0;
+      if (alone && spec && e.mt.on && e.hpass[slot] == e.npass && e.hrow[slot] >= 0) {
+        km = pick(5, std::min(avail, mmax), mcost ? mcost : 0.08 * (cost[1] ? cost[1] : 0.02), &rm); if (!km) alpha[5] += (0.6 - alpha[5]) * 0.03;
+      }
+      if (src && (!kd || rn >= rd) && (!km || rn >= rm)) d.resize(kn);
+      else if (km && (!kd || rm >= rd)) { S->excl(slot, [&] { double t0 = now(); e.draft_mtp(tok, pos, e.hrow[slot], km, d); ema(mcost, (now() - t0) / km, 0.2); }); src = 5; }
       else if (kd) { S->excl(slot, [&] { draft(d, pos, kd); }); src = 1; }
       else src = 0;
       if (!src) d.clear();
@@ -1593,6 +1745,7 @@ struct Generator {
       // each draft token tried is one Bernoulli trial: accepted ones succeed, the first rejected one fails
       for (uint32_t i = 0; i < std::min<uint32_t>(a + 1, d.size()); i++) alpha[src] += ((i < a ? 1.0 : 0.0) - alpha[src]) * 0.1;
       st.vsteps++; st.drafted += d.size(); st.accepted += a;
+      e.hrow[slot] = a;  // the verify pass's row that gave `next` (MTP's hidden input)
       uint32_t base = pos;
       for (uint32_t i = 0; i < a && go && st.made < n; i++) { h.push_back(d[i]); st.made++; kvn = base + 1 + i; go = emit(d[i]); }
       bool stop = !go || st.made >= n;
@@ -1642,8 +1795,11 @@ int main(int argc, char** argv) {
   if (cmd == "serve") for (int i = 3; i + 1 < argc; i += 2) {  // the slots and the KV pool are sized at load
     if (std::string(argv[i]) == "--parallel") e.NSLOT = std::max(1, std::min((int)Engine::VMAX, atoi(argv[i + 1])));
     else if (std::string(argv[i]) == "--kv-pool") e.pool_req = std::max(0, atoi(argv[i + 1]));
+    else if (std::string(argv[i]) == "--mtp") setenv("OURS_MTP", argv[i + 1], 1);
   }
-  double t0 = now(); e.load(argv[2], getenv("OURS_CTX") ? atoi(getenv("OURS_CTX")) : 4096); e.pipelines(); e.record(cmd == "profile", cmd == "check" || cmd == "kld" || cmd == "determinism");
+  double t0 = now(); e.load(argv[2], getenv("OURS_CTX") ? atoi(getenv("OURS_CTX")) : 4096);
+  if (getenv("OURS_MTP") && *getenv("OURS_MTP")) e.load_mtp(getenv("OURS_MTP"));  // before pipelines(): the passes write its input rows
+  e.pipelines(); e.record(cmd == "profile", cmd == "check" || cmd == "kld" || cmd == "determinism" || cmd == "tfcheck");
   fprintf(stderr, "loaded in %.2f s\n", now() - t0);
   if (cmd == "serve") {
 #ifdef OURS_SERVER
@@ -1902,6 +2058,21 @@ int main(int argc, char** argv) {
     // tok_s: tokens made after the prefill's own first token, over the decode time
     printf("{\"n_prompt\": %zu, \"n_gen\": %u, \"prefill_s\": %.4f, \"seconds\": %.4f, \"tok_s\": %.2f, \"steps\": %u, \"verify_steps\": %u, \"drafted\": %u, \"accepted\": %u}\n",
            prompt.size(), st.made, st.prefill_s, st.decode_s, (st.made - 1) / st.decode_s, st.steps, st.vsteps, st.drafted, st.accepted);
+  } else if (cmd == "tfcheck") {  // ours tfcheck <model> <prompt.tok> <gen.tok>: is every generated token the plain decode step's
+    // pick? (speculative output differs only where the batched verify numerics break a near-tie: small margins)
+    auto rd = [&](const char* fn) { std::vector<int32_t> v; FILE* f = fopen(fn, "r"); if (!f) die("no token file"); int t; while (fscanf(f, "%d", &t) == 1) v.push_back(t); fclose(f); return v; };
+    std::vector<int32_t> pr = rd(argv[3]), gn = rd(argv[4]);
+    if (pr.size() + gn.size() + 1 > e.maxctx) die("too long");
+    e.prefill(pr.data(), pr.size(), 0);
+    uint32_t bad = 0; double worst = 0;
+    for (size_t j = 0; j < gn.size(); j++) {
+      if (j) e.feed(gn[j - 1], pr.size() + j - 1);
+      const float* o = j ? e.rb_logits : nullptr;
+      if (!j) { e.logits_now(); o = e.slot_logits(0); }
+      uint32_t am = 0; for (uint32_t v = 1; v < e.NV; v++) if (o[v] > o[am]) am = v;
+      if ((int32_t)am != gn[j]) { double m = o[am] - o[gn[j]]; bad++; worst = std::max(worst, m); fprintf(stderr, "gen %zu: token %d, plain pick %u, margin %.4f\n", j, gn[j], am, m); }
+    }
+    printf("{\"checked\": %zu, \"first_mismatch_margin\": %.4f, \"mismatch\": %u}\n", gn.size(), worst, bad);
   } else if (cmd == "vbench") {  // ours vbench <model> <ctx>: time of one verify pass per token count (vs one decode step)
     uint32_t np = atoi(argv[3]); std::vector<int32_t> toks(np + Engine::VMAX); for (uint32_t i = 0; i < toks.size(); i++) toks[i] = (i * 7919u + 13u) % (e.NV - 1000);
     e.prefill(toks.data(), np, 0);

@@ -11,6 +11,11 @@ OURS_CTX=4096 build/native/engines/ours/ours-server serve <model.gguf> [--port 8
   In chat (short turns after a long first prompt) mode 1 measured best (`results/raw/step5-server3`): the draft model
   first has to catch up on the prompt; mode 3 pays off on long free-form answers. Speculation is exact: greedy output is what plain greedy
   decoding gives (up to float rounding near ties).
+- `--mtp drafter.gguf` (Gemma 4 E2B / E4B): the model's MTP drafter (`gemma4-assistant` GGUF, e.g.
+  `gemma-4-E2B-it-qat-MTP-Q4_0.gguf`) as one more draft source next to the n-gram drafts (with `--spec 1` or `3`). It
+  attends the target's own KV cache, so it needs no prompt of its own: up to 4 tokens per step (`OURS_MTP_N`), all at
+  one position, as llama.cpp's `draft-mtp`. Like every draft, only while one generation runs. Gemma 4 E2B, one user, 400
+  tokens: 68 -> 129 / 200 / 127 tok/s (code edit / summarize / story), llama.cpp Vulkan with its MTP: 89 / 107 / 81.
 - Context: `OURS_CTX` (default 4096). `OURS_KV8=1`: int8 KV cache (half the memory; needed for Qwen3-8B at 4096).
 - Binds 127.0.0.1 by default.
 - `--parallel N` (default 1, max 16): N generations at once (llama-server `-np N -kvu`). Each may use the whole context

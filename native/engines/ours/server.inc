@@ -3,6 +3,7 @@
 // rendered prompt is tokenized as one string with special tokens, as llama-server does); HTTP is cpp-httplib, JSON nlohmann.
 //   ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--spec 0-3] [--draft D.gguf] [--alias name]
 //   (--spec default: 1 n-gram, or 3 n-gram + draft model when --draft is given)
+//   [--mtp drafter.gguf]: Gemma 4's MTP drafter as a draft source too (with --spec 1 or 3)
 //   [--reasoning-format deepseek|none] (default deepseek: a <think> block goes to reasoning_content, as llama-server does)
 //   [--mmproj file.gguf] [--mmproj-threads 6] [--image-min-tokens N] [--image-max-tokens N]: image input (chat content parts {"type": "image_url", "image_url": {"url":
 //   "data:image/...;base64,..."}}), encoded by llama.cpp's mtmd on the CPU (the card keeps its memory for the text model)
@@ -55,6 +56,7 @@ struct Vocab {
     m = llama_model_load_from_file(path, p); if (!m) die("tokenizer: cannot load vocabulary");
     v = llama_model_get_vocab(m);
     const char* t = llama_model_chat_template(m, nullptr); tmpl = t ? t : "chatml";
+    tmpls = common_chat_templates_init(m, "");  // once, here: request threads only read it (a lazy init raced: two requests at once freed each other's)
   }
   std::vector<int32_t> tokenize(const std::string& s, bool add_special = true, bool parse_special = true) {
     int n = -llama_tokenize(v, s.data(), s.size(), nullptr, 0, add_special, parse_special);
@@ -245,7 +247,7 @@ static int serve(Engine& e, int argc, char** argv) {
     std::string k = argv[i], v = argv[i + 1];
     if (k == "--host") host = v; else if (k == "--port") port = atoi(v.c_str()); else if (k == "--spec") spec = atoi(v.c_str());
     else if (k == "--draft") draft = v; else if (k == "--alias") alias = v;
-    else if (k == "--parallel" || k == "--kv-pool") {}  // read at load (main)
+    else if (k == "--parallel" || k == "--kv-pool" || k == "--mtp") {}  // read at load (main)
     else if (k == "--mmproj") mmproj = v; else if (k == "--mmproj-threads") mm_threads = std::max(1, atoi(v.c_str()));
     else if (k == "--image-min-tokens") img_min = atoi(v.c_str()); else if (k == "--image-max-tokens") img_max = atoi(v.c_str());
     else if (k == "--temp" || k == "--temperature") d_temp = atof(v.c_str()); else if (k == "--top-p") d_top_p = atof(v.c_str());

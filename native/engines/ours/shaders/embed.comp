@@ -12,8 +12,8 @@ vec2 scale_min(uvec4 h, uint s) {
 void main() {
   float SC = pc.f1 != 0.0 ? pc.f1 : 1.0;  // f1: scale (Gemma: sqrt(d))
   U4 Q = U4(pc.a0), S = U4(pc.a1); F16 Dd = F16(pc.a2); F32 X = F32(pc.a3);
-  // u0 = 1 (prefill): row t = workgroup x takes the token at position state[1] + t and writes x row t
-  U32 St = U32(pc.a7); uint row = MULTI ? St.v[XO + 1u + 3u * gl_WorkGroupID.x] : pc.u0 == 1u ? St.v[2 + St.v[1] + gl_WorkGroupID.x] : St.v[0];
+  // u0 = 1 (prefill): row t = workgroup x takes the token at position state[1] + t and writes x row t; u0 = 2: the token at a4
+  U32 St = U32(pc.a7); uint row = MULTI ? St.v[XO + 1u + 3u * gl_WorkGroupID.x] : pc.u0 == 1u ? St.v[2 + St.v[1] + gl_WorkGroupID.x] : pc.u0 == 2u ? U32(pc.a4).v[0] : St.v[0];
   X = F32(pc.a3 + 4ul * D * gl_WorkGroupID.x);
   for (uint e = gl_LocalInvocationID.x; e < D; e += 256) {
     if (T == 2) { uint blk = row * (D / 128) + e / 128, y = e % 128; X.v[e] = float(F16(pc.a1).v[blk]) * (((Q.v[blk][y / 32] >> (y % 32)) & 1u) != 0u ? 1.0 : -1.0); continue; }
