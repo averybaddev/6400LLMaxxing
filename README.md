@@ -8,6 +8,33 @@ Bonsai-27B). Prompt processing is faster by 9% to 46% on all models except the t
 speculative decoding: up to 87 tok/s on summarization (llama.cpp's best mode: 52). Qwen3-8B Q3_K_S runs fully on the
 card at 33 tok/s (llama.cpp: 28).
 
+Jump to: [Requirements](#requirements) · [Quick start](#quick-start) · [Supported models](#supported-models) ·
+[Command-line tools](#command-line-tools) · [Settings](#settings) · server manual: [`docs/SERVER.md`](docs/SERVER.md)
+
+## Requirements
+- An AMD Radeon RX 6400 (Navi 24, 4 GB). The engine looks for a Vulkan device named "RX 6400" and stops if there is
+  none; shaders and launch shapes are tuned for this card only.
+- Linux with Mesa's RADV Vulkan driver (tested: Vulkan 1.4), the Vulkan SDK or `glslc` (shaderc), CMake 3.20+, a C++17
+  compiler.
+- For the server and the llama.cpp baseline: a llama.cpp checkout in `native/engines/llamacpp/src` (tested: `cc063c9`),
+  built by `native/engines/llamacpp/build.sh`. The server uses it for the tokenizer, chat templates, images and HTTP;
+  the engine itself does not use llama.cpp.
+
+## Quick start
+```
+git clone https://github.com/averybaddev/6400LLMaxxing && cd 6400LLMaxxing
+# 1. llama.cpp (only needed for the server and the baseline)
+git clone https://github.com/ggml-org/llama.cpp native/engines/llamacpp/src && git -C native/engines/llamacpp/src checkout cc063c9
+native/engines/llamacpp/build.sh
+# 2. this engine
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4
+# 3. serve a model (OpenAI-compatible API on port 8090)
+OURS_CTX=8192 OURS_KV8=1 build/native/engines/ours/ours-server serve ~/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf --port 8090
+curl -s localhost:8090/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":100}'
+```
+Without a built llama.cpp, CMake says so and builds only `ours` (benchmarks and checks, no server).
+
 ## Results at a glance
 Setup: RX 6400 at stock voltage, 43 W cap. Baseline: llama.cpp `cc063c9` Vulkan with its best settings (flash attention,
 ub 512). Speed numbers are the median of 5 runs, each after a cooldown. Quality is measured on wikitext-2 (25,500
@@ -102,26 +129,32 @@ Prompts skip the work of the KV-sharing layers for all rows but the last (as lla
 Quality: instruct mean KL 0.0008 vs llama.cpp Vulkan, top-1 100%. The reasoning model is numerically touchy: ours vs llama.cpp
 Vulkan mean KL ~0.015, while llama.cpp's own CPU vs Vulkan differ by 0.076 (its greedy text diverges at token 19).
 
-## Build
-```
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4
-native/engines/llamacpp/build.sh   # the baseline (and libllama for ours-server's tokenizer)
-```
-Needs the Vulkan SDK (glslc) and Mesa RADV. Supported weights: Q4_K, Q5_K, Q6_K, Q3_K, Q1_0, Q2_0, Q4_0 (GGUF; F16 only for Gemma 4's
+## Supported models
+Weights: Q4_K, Q5_K, Q6_K, Q3_K, Q1_0, Q2_0, Q4_0 (GGUF; F16 only for Gemma 4's
 small per-layer projection, stored as Q8_0); architectures qwen3, llama, mistral3 (head dim 128), qwen35 (Qwen3.5 hybrid:
 Gated DeltaNet + gated attention, head dim 256; n-gram speculative decoding and int8 KV, no draft model for it yet), and
 gemma4 E2B / E4B (head dims 256 sliding window / 512, shared KV layers, per-layer inputs with their table in system RAM,
 soft-capped logits; no MoE 26B-A4B), phi3 (Phi-4 mini: fused Q5_K qkv and gate | up, RoPE on 96 of 128 dims, LongRoPE).
+Tested GGUFs: the models in the tables above. Per-model launch shapes live in `models/tune/` (a model without a file
+there runs with defaults).
 
-## Run
+## Command-line tools
+`gen`, `bench` and the checks take prompts as token ids: a text file of numbers separated by spaces (`.tok`, examples
+in `tools/prompts/`). Make one with the server running:
+`curl -s localhost:8090/tokenize -d '{"content":"your text"}' | python3 -c 'import json,sys; print(*json.load(sys.stdin)["tokens"])' > p.tok`
 ```
 build/native/engines/ours/ours gen <model.gguf> <prompt.tok> 512 1     # greedy, n-gram speculation (token ids in)
 build/native/engines/ours/ours pp|bench|check|kld ...                   # benchmarks and quality gates (see ours.cpp main)
 build/native/engines/ours/ours-server serve <model.gguf> --port 8090    # OpenAI-compatible server: docs/SERVER.md
 ```
-Environment: `OURS_CTX` (context, default 4096), `OURS_KV8=1` (int8 KV cache), `OURS_DRAFT_MODEL` (draft model for `gen` spec 2/3).
 
-## Tools
+## Settings
+`OURS_CTX` (context per user, default 4096), `OURS_KV8=1` (int8 KV cache, half the memory), `OURS_DRAFT_MODEL` (draft
+model for `gen` spec 2/3), `OURS_TEMP` / `OURS_TOP_P` / `OURS_TOP_K` / `OURS_MIN_P` / `OURS_SEED` (sampling for `gen`,
+default greedy). Other `OURS_*` variables in `ours.cpp` are for testing and tuning.
+
+## Tools and results
 `tools/bench.py` (harness: cooldown, 5 reps, telemetry), `tools/spec_bench.py`, `tools/server_bench.py`, `tools/parallel_bench.py`,
 `tools/quality.py` (wikitext KLD gate), `tools/check_all.sh` (all models, all paths vs llama.cpp),
-`tools/tune_matvec.py` / `tools/tune_verify.py` (per-model launch shapes in `models/tune/`).
+`tools/tune_matvec.py` / `tools/tune_verify.py` (per-model launch shapes in `models/tune/`). What is in `results/`:
+[`results/README.md`](results/README.md).

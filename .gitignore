@@ -3,3 +3,5 @@ build/
 *.safetensors
 native/engines/llamacpp/src/
 build2/
+native/engines/llamacpp/build.log
+__pycache__/

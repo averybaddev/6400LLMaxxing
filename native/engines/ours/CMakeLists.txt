@@ -97,4 +97,6 @@ if(EXISTS ${LLAMA_DIR}/build/bin/libllama-common.so AND EXISTS ${LLAMA_DIR}/src/
   target_link_libraries(ours-server Vulkan::Vulkan ${LLAMA_DIR}/build/bin/libllama-common.so ${LLAMA_DIR}/build/bin/libllama.so ${LLAMA_DIR}/build/bin/libmtmd.so pthread)
   set_target_properties(ours-server PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
   add_dependencies(ours-server ours_shaders)
+else()
+  message(WARNING "ours-server skipped: no built llama.cpp in ${LLAMA_DIR} (clone it into src/ and run build.sh; see README, Quick start). Only ours is built.")
 endif()
