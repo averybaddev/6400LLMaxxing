@@ -2,6 +2,7 @@
 // on the RX 6400 only. Vulkan compute, decode path. Dimensions come from the GGUF; tuning per model in models/tune/.
 //   ours check <model.gguf> <ref_logits.bin>   compare logits with llama.cpp position by position
 //   ours bench <model.gguf> <n_prompt> <n_gen>  greedy decode speed (prompt fed token by token in v1)
+#include <atomic>
 #include <vulkan/vulkan.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -1303,12 +1304,15 @@ struct Sched {
 
   void start() { threaded = true; std::thread([this] { worker(); }).detach(); }
   // Runs f with the GPU to itself, as slot s.
-  void excl(uint32_t s, const std::function<void()>& f) {
+  // poll: called on the caller's thread about 10 times a second while the job waits or runs (live progress to a client;
+  // the GPU thread never writes to a socket)
+  void excl(uint32_t s, const std::function<void()>& f, const std::function<void()>* poll = nullptr) {
     if (!threaded) { e.cur_slot = s; f(); return; }
     Job j{s, &f}; std::unique_lock<std::mutex> lk(m);
     if (dec[s]) ndec--;  // the batched steps don't wait for this slot meanwhile
     jobs.push_back(&j); cv.notify_all();
-    cv.wait(lk, [&] { return j.done; });
+    if (poll) while (!cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return j.done; })) { lk.unlock(); (*poll)(); lk.lock(); }
+    else cv.wait(lk, [&] { return j.done; });
     if (dec[s]) ndec++;
   }
   // Pages for positions < npos of slot s; when the pool is short, those of idle slots (least recently used first) are
@@ -1417,7 +1421,10 @@ struct Generator {
   bool lazy_draft = false;
   double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VMAX + 1] = {0}, dcost = 0;
   struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; bool oom = false; };
-  Sched* S; std::unique_ptr<Sched> own; uint32_t slot = 0;  // GPU access (server: shared by the slots' generators); this one's slot
+  Sched* S; std::unique_ptr<Sched> own; uint32_t slot = 0;
+  // Live view of the running generation (server: timings on every chunk, prompt progress). live / pt0 / dt0 are written
+  // and read on the request's thread; pdone (positions read so far) by the GPU thread too.
+  Stats live; double pt0 = 0, dt0 = 0; std::atomic<uint32_t> pdone{0};  // GPU access (server: shared by the slots' generators); this one's slot
 
   Generator(Engine& en, uint32_t sp, const char* draft_model, Sched* sch = nullptr, uint32_t sl = 0) : e(en), spec(sp), S(sch), slot(sl) {
     if (!S) { own.reset(new Sched(e)); S = own.get(); }
@@ -1494,11 +1501,11 @@ struct Generator {
   // reuse false: the whole prompt is processed again (llama-server's cache_prompt false).
   // media: the prompt's images (their positions hold negative ids).
   template <class Emit> Stats generate(const std::vector<int32_t>& prompt, uint32_t n, Emit emit, Sampler* sp = nullptr, bool reuse = true,
-                                       const std::vector<Media>* media = nullptr) {
-    Stats st; uint32_t np = prompt.size();
+                                       const std::vector<Media>* media = nullptr, const std::function<void()>* poll = nullptr) {
+    live = Stats(); Stats& st = live; uint32_t np = prompt.size();
     if (!np || np + n + Engine::VMAX > e.maxctx) die("prompt empty or longer than the context");
     uint32_t c = reuse ? cached(prompt) : 0;  // reuse the KV cache for the common prefix
-    st.cached = c; h.assign(prompt.begin(), prompt.end()); kvn = c;
+    st.cached = c; h.assign(prompt.begin(), prompt.end()); kvn = c; pdone = c; pt0 = now(); dt0 = 0;
     // Qwen3.5: calibration's decode step would write the recurrent state, so it runs first, at position 0 (the prefill then starts over)
     if (spec && !cost[1] && e.hybrid) { S->excl(slot, [&] { calibrate(prompt[0], 0); }); c = 0; st.cached = 0; kvn = 0; }
     auto draw = [&](const float* lo) { sp->dist(lo, e.NV); return sp->draw(); };
@@ -1520,10 +1527,10 @@ struct Generator {
           if (!(room = S->reserve(slot, c0 + T))) return;
           double t1 = now(); e.cur_slot = slot; e.prefill_chunk(h.data() + c0, T, c0, last, emb);
           if (last) { if (sp) e.logits_now(); else tok = e.state[0]; }
-          c0 += T; kvn = c0;
+          c0 += T; kvn = c0; pdone = c0;
           if (c0 < np) S->yield(0.5 * (now() - t1));  // generating slots get a third of the GPU meanwhile
         }
-      });
+      }, poll);
       if (!room) {
         if (S->others_decoding(slot)) { S->wait_release(); continue; }
         st.oom = true; st.prefill_s = now() - tp; return st;
@@ -1539,7 +1546,7 @@ struct Generator {
     if (spec && !cost[1]) S->excl(slot, [&] { if (S->reserve(slot, pos + kmax + 1)) calibrate(tok, pos); });
     std::vector<int32_t> d, in; std::vector<uint32_t> vo;
     S->decoding(slot, true);
-    double t = now(); bool go = true;
+    double t = now(); bool go = true; dt0 = t;
     while (go && st.made < n) {
       h.push_back(tok); st.made++; kvn = pos;  // h[pos] = tok
       if (!emit(tok) || st.made >= n) break;
