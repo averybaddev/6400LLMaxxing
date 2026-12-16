@@ -24,6 +24,14 @@ OURS_CTX=4096 build/native/engines/ours/ours-server serve <model.gguf> [--port 8
   the new turn), reported as `usage.prompt_tokens_details.cached_tokens`. Idle slots' caches give way (least recently
   used first) when the pool runs short; a request that finds no room waits for a running one to end.
 
+Images (Gemma 4 only): `--mmproj <file.gguf>` (the model's vision file), `--mmproj-threads 6`, `--image-min-tokens N`,
+`--image-max-tokens N` (as llama-server; default llama.cpp's per-model budget, Gemma 4: 280 tokens per image of up to 1120).
+Chat content parts `{"type": "image_url", "image_url": {"url": "data:image/...;base64,..."}}` (base64 data URLs only) are
+encoded by llama.cpp's mtmd on the CPU (the card's memory stays with the text model; as llama-server with
+`--no-mmproj-offload`), then enter the model as embedding rows. Encoded images are cached by hash (16), and the prompt cache
+treats the same image as the same tokens. `/props` reports `modalities.vision`. At the same image budget the prompts match
+llama-server's token for token.
+
 Options also: `--reasoning-format deepseek|none` (default deepseek: a `<think>` block goes to `reasoning_content`, as
 llama-server does).
 

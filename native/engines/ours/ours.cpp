@@ -883,17 +883,30 @@ struct Engine {
       PC am{}; am.a[0] = logits_a; am.u0 = NV; dispatch("argmax", 1, am); barrier();
     }, false);
   }
-  // One prompt piece as the generator runs it (GPU idle after).
-  void prefill_chunk(const int32_t* toks, uint32_t T, uint32_t p0, bool last) {
-    if (gemma) { prefill(toks, T, p0, last); return; }
+  // One prompt piece as the generator runs it (GPU idle after). emb: the rows' input embeddings instead of tokens ([T][D]
+  // floats, an image's encoder output; Gemma 4 only).
+  void prefill_chunk(const int32_t* toks, uint32_t T, uint32_t p0, bool last, const float* emb = nullptr) {
+    if (gemma) { pf_init(); prefill_gemma_ub(toks, T, p0, last, emb); VK(vkQueueWaitIdle(queue)); pci = 0; return; }
+    if (emb) die("embedding input: Gemma 4 only");
     pf_init(); prefill_ub(toks, T, p0, last); VK(vkQueueWaitIdle(queue)); pci = 0;
   }
   // Gemma 4 prompt micro-batch: GEMMs over the T rows (one submission per layer), attention in VMAX-row pieces with the
   // decode kernel (each row reads its window / prefix). last: then the LM head on the last row, as prefill_ub.
-  void prefill_gemma_ub(const int32_t* toks, uint32_t T, uint32_t p0, bool last) {
+  // emb: input embedding rows (an image) instead of tokens: not scaled, per-layer inputs from token 0 (as llama.cpp)
+  Buf upl{};  // their staging copy (CPU writes only; the GPU just reads it, after the previous piece has finished)
+  void prefill_gemma_ub(const int32_t* toks, uint32_t T, uint32_t p0, bool last, const float* emb = nullptr) {
+    if (emb) { if (!upl.size) upl = alloc((size_t)UB * D * 4, BAR); memcpy(upl.map, emb, (size_t)T * D * 4); }
     pf_run([&] {
-      set_state(&p0, 1, 1); set_state((const uint32_t*)toks, 2 + p0, T); put_slot(cb);
-      PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; e.f1 = sqrtf((float)D); dispatch("embed", T, e);
+      set_state(&p0, 1, 1);
+      if (emb) { std::vector<uint32_t> z(T, 0); set_state(z.data(), 2 + p0, T); } else set_state((const uint32_t*)toks, 2 + p0, T);
+      put_slot(cb);
+      if (emb) {
+        VkMemoryBarrier b1{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b1, 0, nullptr, 0, nullptr);
+        VkBufferCopy bc{0, PX - pf.addr, (VkDeviceSize)T * D * 4}; vkCmdCopyBuffer(cb, upl.b, pf.b, 1, &bc);
+        VkMemoryBarrier b2{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b2, 0, nullptr, 0, nullptr);
+      } else { PC e{}; e.a[0] = embd.a0; e.a[1] = embd.a1; e.a[2] = embd.a2; e.a[3] = PX; e.u0 = 1; e.f1 = sqrtf((float)D); dispatch("embed", T, e); }
       PC e2{}; e2.a[0] = ple.a0; e2.a[1] = ple.a1; e2.a[2] = ple.a2; e2.a[3] = PPLR; e2.u0 = 1; e2.f1 = sqrtf((float)PLD) / sqrtf(2.0f); dispatch("embed_ple", T, e2); barrier();
       quant(D, 0, PX, 0, T); barrier();
       gemm(plproj, false, T, PPLE, NL * PLD); barrier();
@@ -1364,6 +1377,9 @@ struct Sched {
 // Greedy generation with speculative decoding (Step 4). spec 0: plain; 1: n-gram prompt lookup; 2: draft model;
 // 3: n-gram when it matches, else draft model. Keeps the token history between calls, so a new prompt that shares a
 // prefix with the last conversation only prefills the new part (prompt cache). OURS_DRAFT = max draft tokens (default 7).
+// An image in a prompt: positions pos .. pos+n-1 take these input embedding rows ([n][D], the vision encoder's output);
+// the prompt holds negative ids there (from the image's hash, so the prompt cache sees the same image as the same tokens).
+struct Media { uint32_t pos = 0, n = 0; std::vector<float> emb; };
 struct Generator {
   Engine& e; Engine* dm = nullptr; uint32_t spec, kmax, nmin, nmax = 4;
   std::vector<int32_t> h;  // tokens; KV of positions < kvn is valid (h[kvn] is the next token to run, if any)
@@ -1392,7 +1408,11 @@ struct Generator {
       if (h.size() < (size_t)n + 1) continue;
       const int32_t* suf = &h[h.size() - n];
       for (int i = (int)h.size() - n - 1; i >= 0; i--)
-        if (std::equal(suf, suf + n, &h[i])) { size_t st = i + n; d.assign(h.begin() + st, h.begin() + std::min(h.size(), st + k)); return n; }
+        if (std::equal(suf, suf + n, &h[i])) {
+          size_t st = i + n; d.assign(h.begin() + st, h.begin() + std::min(h.size(), st + k));
+          for (size_t j = 0; j < d.size(); j++) if (d[j] < 0) { d.resize(j); break; }  // image rows are not tokens
+          return d.empty() ? 0 : n;
+        }
     }
     return 0;
   }
@@ -1442,7 +1462,9 @@ struct Generator {
   }
   void forget() { h.clear(); kvn = 0; dpos = 0; }  // its pages were taken (server)
   // reuse false: the whole prompt is processed again (llama-server's cache_prompt false).
-  template <class Emit> Stats generate(const std::vector<int32_t>& prompt, uint32_t n, Emit emit, Sampler* sp = nullptr, bool reuse = true) {
+  // media: the prompt's images (their positions hold negative ids).
+  template <class Emit> Stats generate(const std::vector<int32_t>& prompt, uint32_t n, Emit emit, Sampler* sp = nullptr, bool reuse = true,
+                                       const std::vector<Media>* media = nullptr) {
     Stats st; uint32_t np = prompt.size();
     if (!np || np + n + Engine::VMAX > e.maxctx) die("prompt empty or longer than the context");
     uint32_t c = reuse ? cached(prompt) : 0;  // reuse the KV cache for the common prefix
@@ -1458,9 +1480,15 @@ struct Generator {
       S->excl(slot, [&] {
         while (c0 < np) {
           // while others generate, 128-token pieces (same speed: they wait at most one piece between their steps)
-          uint32_t T = std::min(S->others_decoding(slot) ? 128u : Engine::UB, np - c0); bool last = c0 + T >= np;
+          uint32_t T = std::min(S->others_decoding(slot) ? 128u : Engine::UB, np - c0); const float* emb = nullptr;
+          if (h[c0] < 0) {  // an image: its embedding rows (a piece never mixes them with tokens)
+            const Media* m = nullptr; if (media) for (auto& x : *media) if (c0 >= x.pos && c0 < x.pos + x.n) m = &x;
+            if (!m) die("prompt image without embeddings");
+            T = std::min(T, m->pos + m->n - c0); emb = m->emb.data() + (size_t)(c0 - m->pos) * e.D;
+          } else { uint32_t j = c0; while (j < c0 + T && h[j] >= 0) j++; T = j - c0; }
+          bool last = c0 + T >= np;
           if (!(room = S->reserve(slot, c0 + T))) return;
-          double t1 = now(); e.cur_slot = slot; e.prefill_chunk(h.data() + c0, T, c0, last);
+          double t1 = now(); e.cur_slot = slot; e.prefill_chunk(h.data() + c0, T, c0, last, emb);
           if (last) { if (sp) e.logits_now(); else tok = e.state[0]; }
           c0 += T; kvn = c0;
           if (c0 < np) S->yield(0.5 * (now() - t1));  // generating slots get a third of the GPU meanwhile
