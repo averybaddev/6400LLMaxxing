@@ -30,8 +30,9 @@ void main() {
   barrier();
   bool neox = (pc.u3 & 1u) != 0u;
   const uint HR = NROT / 2;
-  uint i = neox ? (d & (HR - 1u)) : (d >> 1), partner = d < NROT ? (neox ? (d ^ HR) : (d ^ 1u)) : d;
-  bool lo = neox ? (d & HR) == 0u : (d & 1u) == 0u;
+  // NEOX pairs (i, i + HR), HR = NROT / 2 (any even NROT: Phi-4 rotates 96 of 128), else adjacent (2i, 2i + 1)
+  bool lo = neox ? d < HR : (d & 1u) == 0u;
+  uint i = neox ? (lo ? d : d - HR) : (d >> 1), partner = d < NROT ? (neox ? (lo ? d + HR : d - HR) : (d ^ 1u)) : d;
   float theta = float(pos) * F32(pc.a8).v[min(i, HR - 1u)];
   float ang = fract(theta * 0.15915494309189535) * 6.283185307179586;  // range-reduce: GPU sin/cos lose accuracy on big angles
   float c = cos(ang) * pc.f1, s = sin(ang) * pc.f1, o = t[partner];

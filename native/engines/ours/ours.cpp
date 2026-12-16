@@ -30,7 +30,7 @@
 static void die(const char* m) { fprintf(stderr, "%s\n", m); exit(1); }
 
 // ---- Model shape, filled from the GGUF at load ----
-constexpr uint32_t GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q8_0 = 8, GGML_Q3_K = 11, GGML_Q4_K = 12, GGML_Q6_K = 14, GGML_Q1_0 = 41, GGML_Q2_0 = 42;
+constexpr uint32_t GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q8_0 = 8, GGML_Q3_K = 11, GGML_Q4_K = 12, GGML_Q5_K = 13, GGML_Q6_K = 14, GGML_Q1_0 = 41, GGML_Q2_0 = 42;
 
 // ---- Minimal GGUF reader ----
 struct Tensor { uint32_t type; std::vector<uint64_t> ne; uint64_t off; };
@@ -239,6 +239,12 @@ struct Engine {
       if (weights.map) for (size_t b = 0; b < nb; b++) {
         memcpy(hostp(m.a1) + b * 16, src + b * 144, 16); memcpy(hostp(m.a0) + b * 128, src + b * 144 + 16, 128);
       }
+    } else if (t.type == GGML_Q5_K) {  // block: d, dmin, scales[12] (16 B header), qh[32], qs[128] -> qs then qh (10 uvec4), header
+      m.a0 = place(nb * 160); m.a1 = place(nb * 16);
+      if (weights.map) for (size_t b = 0; b < nb; b++) {
+        const uint8_t* s5 = src + b * 176; memcpy(hostp(m.a1) + b * 16, s5, 16);
+        memcpy(hostp(m.a0) + b * 160, s5 + 48, 128); memcpy(hostp(m.a0) + b * 160 + 128, s5 + 16, 32);
+      }
     } else if (t.type == GGML_Q6_K) {  // block: ql[128], qh[64], scales[16], d
       m.a0 = place(nb * 192); m.a1 = place(nb * 16); m.a2 = place(nb * 2);
       if (weights.map) for (size_t b = 0; b < nb; b++) {
@@ -310,6 +316,15 @@ struct Engine {
     }
     NATT = na;
   }
+  // Rows r0 .. r0+n-1 of a (repacked) matrix, as its own matrix: fused tensors (Phi-3 attn_qkv, ffn_up = gate | up).
+  Mat rows_of(const Mat& m, uint32_t r0, uint32_t n) {
+    Mat r = m; r.rows = n; const uint64_t nb = (uint64_t)r0 * (m.K / 256);
+    if (m.type == GGML_Q4_K) { r.a0 += nb * 128; r.a1 += nb * 16; }
+    else if (m.type == GGML_Q5_K) { r.a0 += nb * 160; r.a1 += nb * 16; }
+    else if (m.type == GGML_Q6_K) { r.a0 += nb * 192; r.a1 += nb * 16; r.a2 += nb * 2; }
+    else die("fused tensor split: unsupported weight type");
+    return r;
+  }
   void build() {
     if (gemma) { build_gemma(); return; }
     used = 0; sused = 0; L.resize(NL);
@@ -331,11 +346,18 @@ struct Engine {
         if (gp.size() != NVH || A.size() != NVH || nw.size() != 128) die("bad DeltaNet parameter sizes");
         gp.insert(gp.end(), A.begin(), A.end()); gp.insert(gp.end(), nw.begin(), nw.end()); y.gp = floats(gp);
       } else {
+        if (g.has(b + "attn_qkv.weight")) {  // fused (Phi-3): rows q | k | v
+          Mat f = mat(b + "attn_qkv.weight", D, (NH + 2 * NKV) * HD);
+          y.q = rows_of(f, 0, NH * HD); y.k = rows_of(f, NH * HD, NKV * HD); y.v = rows_of(f, (NH + NKV) * HD, NKV * HD);
+        } else {
         y.q = mat(b + "attn_q.weight", D, NH * HD * (hybrid ? 2 : 1)); y.k = mat(b + "attn_k.weight", D, NKV * HD); y.v = mat(b + "attn_v.weight", D, NKV * HD);
+        }
         y.o = mat(b + "attn_output.weight", NH * HD, D);
         if (qknorm) { y.q_norm = f32(b + "attn_q_norm.weight", HD); y.k_norm = f32(b + "attn_k_norm.weight", HD); }
       }
-      y.gate = mat(b + "ffn_gate.weight", D, F); y.up = mat(b + "ffn_up.weight", D, F); y.down = mat(b + "ffn_down.weight", F, D);
+      if (g.has(b + "ffn_gate.weight")) { y.gate = mat(b + "ffn_gate.weight", D, F); y.up = mat(b + "ffn_up.weight", D, F); }
+      else { Mat f = mat(b + "ffn_up.weight", D, 2 * F); y.gate = rows_of(f, 0, F); y.up = rows_of(f, F, F); }  // fused (Phi-3): gate | up
+      y.down = mat(b + "ffn_down.weight", F, D);
       y.attn_norm = f32(b + "attn_norm.weight", D); y.ffn_norm = f32(b + (hybrid ? "post_attention_norm.weight" : "ffn_norm.weight"), D);
     }
     NATT = na; NLIN = nl;
@@ -367,7 +389,7 @@ struct Engine {
   void hparams() {
     std::string arch = g.strs["general.architecture"];
     if (arch == "gemma4") { hparams_gemma(); return; }
-    if (arch != "qwen3" && arch != "llama" && arch != "mistral3" && arch != "qwen35") die(("unsupported architecture " + arch).c_str());
+    if (arch != "qwen3" && arch != "llama" && arch != "mistral3" && arch != "qwen35" && arch != "phi3") die(("unsupported architecture " + arch).c_str());
     hybrid = arch == "qwen35";
     if (hybrid && NSLOT > 1) { fprintf(stderr, "note: Qwen3.5 runs one sequence at a time (its recurrent state is not per slot yet)\n"); NSLOT = 1; }
     auto key = [&](const char* k) { return arch + "." + k; };
@@ -378,7 +400,7 @@ struct Engine {
     if (g.getn(key("attention.value_length"), HD) != HD || (HD != 128 && !(hybrid && HD == 256))) die("head dim must be 128 (256: Qwen3.5)");
     if (NH % NKV || NH / NKV > (hybrid ? 8u : 4u)) die("too many query heads per KV head");
     NROT = g.getn(key("rope.dimension_count"), HD);
-    if (NROT > HD || (NROT & (NROT - 1))) die("rotated dims must be a power of two <= head dim");
+    if (NROT > HD || (NROT & 1)) die("rotated dims must be even and <= head dim");
     if (hybrid) {
       NKH = g.getn(key("ssm.group_count")); NVH = g.getn(key("ssm.time_step_rank")); KD = 128 * NKH; VD = g.getn(key("ssm.inner_size")); CD = 2 * KD + VD;
       if (g.getn(key("ssm.state_size")) != 128 || VD != 128 * NVH || g.getn(key("ssm.conv_kernel")) != 4 || NVH % NKH) die("unsupported DeltaNet shape");
@@ -387,7 +409,7 @@ struct Engine {
     // Llama-4-style query temperature (mistral3): 1 + s*ln(floor(pos / n_orig) + 1) is exactly 1 while pos < n_orig
     if (g.getn(key("attention.temperature_scale"), 0) != 0 && maxctx > g.getn(key("rope.scaling.original_context_length"), 0))
       die("attention temperature scaling would be active within the context: not supported");
-    neox = arch == "qwen3" || hybrid; qknorm = hybrid || g.has("blk.0.attn_q_norm.weight");  // Qwen3.5: layer 0 is DeltaNet
+    neox = arch == "qwen3" || hybrid || arch == "phi3"; qknorm = hybrid || g.has("blk.0.attn_q_norm.weight");  // Qwen3.5: layer 0 is DeltaNet
     if (g.getn("tokenizer.ggml.add_bos_token", 0)) bos = g.getn("tokenizer.ggml.bos_token_id");
     eos = g.getn("tokenizer.ggml.eos_token_id", -1);
     // RoPE as ggml computes it, folded into one frequency per pair: base^(-2i/d), divided by llama3 rope_freqs,
@@ -409,6 +431,14 @@ struct Engine {
     if (scaling == "linear") fs = 1.0f / g.getn(key("rope.scaling.factor"));
     const float* ff = nullptr;
     if (g.has("rope_freqs.weight")) ff = (const float*)g.ptr(g.get("rope_freqs.weight"));
+    if (g.has("rope_factors_long.weight")) {  // LongRoPE (Phi-3): long factors when the context passes the original one (as llama.cpp)
+      bool lng = maxctx > g.getn(key("rope.scaling.original_context_length"), 0);
+      const Tensor& t = g.get(lng ? "rope_factors_long.weight" : "rope_factors_short.weight");
+      if (t.type != GGML_F32 || t.ne[0] != NROT / 2) die("bad rope factors");
+      ff = (const float*)g.ptr(t);
+      fprintf(stderr, "LongRoPE: %s factors (ctx %u, original %g)\n", lng ? "long" : "short", maxctx, g.getn(key("rope.scaling.original_context_length"), 0));
+    }
+    rope_mscale *= g.getn(key("rope.scaling.attn_factor"), 1.0);  // llama.cpp multiplies its rope attn factor by this (Phi-3: 1.19)
     rope_freq.resize(NROT / 2); float th = 1.0f;
     for (uint32_t i = 0; i < NROT / 2; i++, th *= theta_scale) {
       float extrap = th / (ff ? ff[i] : 1.0f), mix = 0;
@@ -551,7 +581,7 @@ struct Engine {
     P["norm_add"] = pipe("norm_add", {D}); P["ple_comb"] = pipe("ple_comb", {}); P["softcap"] = pipe("softcap", {});
     P["add_partials"] = pipe("add_partials", {}); P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
   }
-  static const char* ty(uint32_t type) { return type == GGML_Q4_0 ? "q40" : type == GGML_Q8_0 ? "q80" : type == GGML_Q6_K ? "q6k" : type == GGML_Q3_K ? "q3k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k"; }
+  static const char* ty(uint32_t type) { return type == GGML_Q5_K ? "q5k" : type == GGML_Q4_0 ? "q40" : type == GGML_Q8_0 ? "q80" : type == GGML_Q6_K ? "q6k" : type == GGML_Q3_K ? "q3k" : type == GGML_Q1_0 ? "q10" : type == GGML_Q2_0 ? "q20" : "q4k"; }
   static std::string key(uint32_t type, uint32_t K, int mode) {
     return std::string(ty(type)) + std::to_string(K) + "_" + std::to_string(mode);
   }

@@ -27,6 +27,11 @@ check /mnt/ssd1tb/models/Bonsai-27B-GGUF/Bonsai-27B-Q1_0.gguf $R/ref_Bonsai-27B-
 MODES=("" "OURS_KV8=1" "OURS_PREFILL=84" "OURS_VERIFY=4" "OURS_VERIFY=16" "OURS_KV8=1 OURS_VERIFY=8")
 check ~/models/Gemma4-E2B-QAT/gemma-4-E2B_q4_0-it.gguf $R/ref_gemma-4-E2B_q4_0.bin
 check ~/models/Gemma4-E4B-QAT/gemma-4-E4B_q4_0-it.gguf $R/ref_gemma-4-E4B_q4_0.bin
+# Phi-4 mini (phi3: fused Q5_K qkv, fused gate|up, RoPE on 96 of 128 dims, LongRoPE short factors at ctx 4096). The reasoning
+# model is touchy: llama.cpp's own CPU and Vulkan logits differ by mean KL ~0.08 there, ours vs Vulkan ~0.015.
+MODES=("" "OURS_KV8=1" "OURS_PREFILL=82" "OURS_VERIFY=4" "OURS_VERIFY=8")
+check /mnt/ssd1tb/models/Phi-4-mini-instruct/Phi-4-mini-instruct-Q4_K_M.gguf $R/ref_Phi-4-mini-instruct-Q4_K_M.bin
+check /mnt/ssd1tb/models/Phi-4-mini-reasoning/Phi-4-mini-reasoning-Q4_K_M.gguf $R/ref_Phi-4-mini-reasoning-Q4_K_M.bin
 # multi-slot passes (server --parallel): each slot's logits as when it runs alone, scattered KV pages
 for m in /mnt/ssd1tb/models/Bonsai-8B-GGUF/Bonsai-8B-Q1_0.gguf /mnt/ssd1tb/models/Llama-3.2-3B-Instruct/Llama-3.2-3B-Instruct-Q4_K_M.gguf; do
   printf "%-38s %-26s " "$(basename $m .gguf)" "multitest KV8"; OURS_KV8=1 OURS_CTX=2048 $O multitest $m 2>/dev/null | head -1

@@ -17,6 +17,20 @@ layout(constant_id = 10) const bool PRE = false;  // input already int8 (quant_r
 layout(local_size_x_id = 0) in;
 #include "load_x.glsl"
 // Weights: a0 = qs stream [row][block][8] uvec4, a1 = header stream [row][block] uvec4 (d, dmin, 12 scale bytes); a2/a3 second matrix.
+// Q5K (Q5_K, same header and nibbles): a0 holds 10 uvec4 per block, the 8 of qs then the 32 bytes of qh (byte l, bit 2j + h:
+// fifth bit of position 64j + 32h + l), OR-ed into the nibbles before the same math.
+#ifdef Q5K
+const uint QSTR = 10;
+#else
+const uint QSTR = 8;
+#endif
+void nib(U4 Q, uint blk, uint i, out uvec4 lo, out uvec4 hi) {  // the 16 + 16 weights of chunk i (positions 64j + 16(i&1) .. and +32)
+  uvec4 q = Q.v[blk * QSTR + i]; lo = q & 0x0F0F0F0Fu; hi = (q >> 4) & 0x0F0F0F0Fu;
+#ifdef Q5K
+  uvec4 qh = Q.v[blk * QSTR + 8 + (i & 1u)]; uint j = i >> 1;
+  lo |= ((qh >> (2 * j)) & 0x01010101u) << 4; hi |= ((qh >> (2 * j + 1)) & 0x01010101u) << 4;
+#endif
+}
 // a4 = input, a5 = norm weight, a6 = output, u0 = rows.
 
 uint byte_at(uvec4 h, uint k) { return (h[1 + (k >> 2)] >> (8 * (k & 3))) & 0xFFu; }
@@ -24,18 +38,18 @@ vec2 scale_min(uvec4 h, uint s) {
   if (s < 4) return vec2(byte_at(h, s) & 63u, byte_at(h, s + 4) & 63u);
   return vec2((byte_at(h, s + 4) & 0xFu) | ((byte_at(h, s - 4) >> 6) << 4), (byte_at(h, s + 4) >> 4) | ((byte_at(h, s) >> 6) << 4));
 }
-float chunk(uvec4 q, uvec4 h, uint j, vec4 xl[4], vec4 xh[4], float sl, float sh) {
+float chunk(uvec4 lo, uvec4 hi, uvec4 h, uint j, vec4 xl[4], vec4 xh[4], float sl, float sh) {
   vec2 dm = unpackHalf2x16(h.x), a = scale_min(h, 2 * j), b = scale_min(h, 2 * j + 1);
   float dl = 0.0, dh = 0.0;
-  for (uint c = 0; c < 4; c++) { dl += dot(b4(q[c] & 0x0F0F0F0Fu), xl[c]); dh += dot(b4((q[c] >> 4) & 0x0F0F0F0Fu), xh[c]); }
+  for (uint c = 0; c < 4; c++) { dl += dot(b4(lo[c]), xl[c]); dh += dot(b4(hi[c]), xh[c]); }
   return dm.x * (a.x * dl + b.x * dh) - dm.y * (a.y * sl + b.y * sh);
 }
 #ifdef Q8
 // int8 input: a chunk's weights are decoded once (nibbles, scale products), then applied to each input column.
 struct W8 { uvec4 lo, hi; vec4 s; };  // s = (d * scale_lo, d * scale_hi, dmin * min_lo, dmin * min_hi)
-W8 dec8(uvec4 q, uvec4 h, uint j) {
+W8 dec8(U4 Q, uint blk, uint i, uvec4 h, uint j) {
   vec2 dm = unpackHalf2x16(h.x), a = scale_min(h, 2 * j), b = scale_min(h, 2 * j + 1);
-  W8 w; w.lo = q & 0x0F0F0F0Fu; w.hi = (q >> 4) & 0x0F0F0F0Fu; w.s = vec4(dm.x * a.x, dm.x * b.x, dm.y * a.y, dm.y * b.y);
+  W8 w; nib(Q, blk, i, w.lo, w.hi); w.s = vec4(dm.x * a.x, dm.x * b.x, dm.y * a.y, dm.y * b.y);
   return w;
 }
 float apply8(W8 w, uint x4, uint col) {  // x4 = first word of the 16 low-nibble positions in the slice (high nibbles: +8)
@@ -64,8 +78,8 @@ void main() {
 #ifdef Q8
       for (uint r = 0; r < NR; r++) {
         uint blk = min(row0 + r, pc.u0 - 1u) * NB + b;
-        W8 w = dec8(Q.v[blk * 8 + i], H.v[blk], j), w2;
-        if (DUAL) w2 = dec8(Q2.v[blk * 8 + i], H2.v[blk], j);
+        W8 w = dec8(Q, blk, i, H.v[blk], j), w2;
+        if (DUAL) w2 = dec8(Q2, blk, i, H2.v[blk], j);
         for (uint col = 0; col < CPG; col++) {
           acc[r * CPG + col] += apply8(w, x4, col);
           if (DUAL) acc2[r * CPG + col] += apply8(w2, x4, col);
@@ -77,8 +91,8 @@ void main() {
       float sl = dot(xl[0] + xl[1] + xl[2] + xl[3], vec4(1.0)), sh = dot(xh[0] + xh[1] + xh[2] + xh[3], vec4(1.0));
       for (uint r = 0; r < NR; r++) {
         uint blk = min(row0 + r, pc.u0 - 1u) * NB + b;
-        acc[r] += chunk(Q.v[blk * 8 + i], H.v[blk], j, xl, xh, sl, sh);
-        if (DUAL) acc2[r] += chunk(Q2.v[blk * 8 + i], H2.v[blk], j, xl, xh, sl, sh);
+        uvec4 lo, hi; nib(Q, blk, i, lo, hi); acc[r] += chunk(lo, hi, H.v[blk], j, xl, xh, sl, sh);
+        if (DUAL) { nib(Q2, blk, i, lo, hi); acc2[r] += chunk(lo, hi, H2.v[blk], j, xl, xh, sl, sh); }
       }
 #endif
     }

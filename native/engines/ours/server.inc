@@ -1,6 +1,6 @@
 // OpenAI-compatible HTTP server (Step 5). Built into ours-server only (OURS_SERVER), included by ours.cpp.
-// Tokenizer from libllama (vocabulary only, no weights), chat template from libllama-common (Jinja, as llama-server; template
-// text is tokenized with special tokens, user text without); HTTP is cpp-httplib, JSON nlohmann.
+// Tokenizer from libllama (vocabulary only, no weights), chat template from libllama-common (Jinja, as llama-server; the
+// rendered prompt is tokenized as one string with special tokens, as llama-server does); HTTP is cpp-httplib, JSON nlohmann.
 //   ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--spec 0-3] [--draft D.gguf] [--alias name]
 //   (--spec default: 1 n-gram, or 3 n-gram + draft model when --draft is given)
 //   [--reasoning-format deepseek|none] (default deepseek: a <think> block goes to reasoning_content, as llama-server does)
@@ -71,7 +71,7 @@ struct Vocab {
   // A chat request as llama-server takes it (llama.cpp's own parsers and chat session): messages (incl. tool results and
   // assistant tool_calls), tools / tool_choice / parallel_tool_calls, chat_template_kwargs (each key to the template;
   // enable_thinking bool), reasoning_effort (checked against the template's levels, "none" = no thinking). Returns the
-  // prompt tokens (template text with special tokens, user text without); sess parses the reply. Throws on bad input.
+  // prompt tokens; sess parses the reply. Throws on bad input.
   std::vector<int32_t> chat(const json& body, common_reasoning_format rf, std::shared_ptr<common_chat_session>& sess, std::vector<Media>& media) {
     if (!tmpls) tmpls = common_chat_templates_init(m, "");
     const auto caps = common_chat_templates_get_caps(tmpls.get());
@@ -110,14 +110,9 @@ struct Vocab {
     }
     sess = std::make_shared<common_chat_session>(tmpls.get(), v, in);
     if (!files.empty()) return with_images(*sess, files, media);
-    std::vector<int32_t> toks; bool first = true;
-    for (auto& part : sess->prompt().parts) {
-      int n = -llama_tokenize(v, part.text.data(), part.text.size(), nullptr, 0, first, !part.is_input());
-      std::vector<int32_t> t(std::max(n, 0));
-      if (n > 0 && llama_tokenize(v, part.text.data(), part.text.size(), t.data(), n, first, !part.is_input()) != n) throw std::runtime_error("tokenize failed");
-      toks.insert(toks.end(), t.begin(), t.end()); first = false;
-    }
-    return toks;
+    // as llama-server: the rendered prompt as one string, special tokens parsed (templates may build a tag from pieces,
+    // e.g. Phi-3's '<|' + role + '|>', so the template / input split cannot decide what is special)
+    return tokenize(sess->prompt().str(), true, true);
   }
   bool eog(int32_t t) { return llama_vocab_is_eog(v, t); }
   // Images (--mmproj): each image_url part becomes a marker in the template's text; the prompt is then split into text and
@@ -181,17 +176,14 @@ struct Vocab {
     }
     std::vector<mtmd_input_text> texts; std::vector<mtmd_input_part> parts; std::vector<std::string> keep;
     std::vector<std::pair<int, size_t>> order;  // (0 text index | 1 bitmap index)
-    size_t nb = 0; const std::string mk = MARKER;
-    for (auto& part : sess.prompt().parts) {
-      size_t p = 0;
-      for (;;) {
-        size_t q = part.text.find(mk, p);
-        std::string seg = part.text.substr(p, q == std::string::npos ? std::string::npos : q - p);
-        if (!seg.empty()) { keep.push_back(seg); texts.push_back({nullptr, 0, false, !part.is_input()}); order.push_back({0, texts.size() - 1}); }
-        if (q == std::string::npos) break;
-        if (nb >= bms.size()) throw std::runtime_error("more image markers than images");
-        order.push_back({1, nb++}); p = q + mk.size();
-      }
+    size_t nb = 0; const std::string mk = MARKER, all = sess.prompt().str();  // as llama-server: one string, special tokens parsed
+    for (size_t p = 0;;) {
+      size_t q = all.find(mk, p);
+      std::string seg = all.substr(p, q == std::string::npos ? std::string::npos : q - p);
+      if (!seg.empty()) { keep.push_back(seg); texts.push_back({nullptr, 0, true, true}); order.push_back({0, texts.size() - 1}); }
+      if (q == std::string::npos) break;
+      if (nb >= bms.size()) throw std::runtime_error("more image markers than images");
+      order.push_back({1, nb++}); p = q + mk.size();
     }
     if (nb != bms.size()) throw std::runtime_error("the chat template dropped an image");
     for (size_t i = 0; i < texts.size(); i++) { texts[i].text = keep[i].c_str(); texts[i].text_len = keep[i].size(); }
@@ -376,6 +368,7 @@ static int serve(Engine& e, int argc, char** argv) {
       body = json::parse(req.body);
       if (chat) prompt = vocab.chat(body, common_reasoning_format_from_name(rformat), sess, media); else prompt = prompt_tokens(body.at("prompt"));
     } catch (const std::exception& ex) { return fail(400, std::string("bad request: ") + ex.what()); }
+    if (getenv("OURS_DEBUG_PROMPT")) { fprintf(stderr, "prompt (%zu):", prompt.size()); for (int32_t t : prompt) fprintf(stderr, " %d:%s", t, t >= 0 ? vocab.piece(t, true).c_str() : "<img>"); fprintf(stderr, "\n"); }
     uint32_t room = e.maxctx > prompt.size() + Engine::VMAX ? e.maxctx - prompt.size() - Engine::VMAX : 0;
     if (prompt.empty() || room == 0) return fail(400, "prompt is empty or does not fit the context (" + std::to_string(e.maxctx) + " tokens)");
     uint32_t maxt = room;

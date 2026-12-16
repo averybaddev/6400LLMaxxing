@@ -3,7 +3,8 @@
 #extension GL_EXT_control_flow_attributes : require
 #include "common.glsl"
 // Prefill GEMM: out[t][row] (+)= sum_k W[row][k] x[t][k], weights in our repacked GGUF formats, x int8 from quant_rows.
-// QT (compile-time): 4 Q4_K, 6 Q6_K, 3 Q3_K, 1 Q1_0, 2 Q2_0, 5 Q4_0, 8 Q8_0. A workgroup computes a BM x BN tile, stepping K by 128: it unpacks the
+// QT (compile-time): 4 Q4_K, 6 Q6_K, 3 Q3_K, 1 Q1_0, 2 Q2_0, 5 Q4_0, 8 Q8_0, 7 Q5_K (the Q4_K path plus the fifth bits, stored
+// after each block's qs: 10 uvec4 per block, see matvec_q4k). A workgroup computes a BM x BN tile, stepping K by 128: it unpacks the
 // weight tile to int8 bytes in LDS (Q6_K as q - 32, Q1_0 as +-1, Q2_0 as q - 1: signed; Q4_K as unsigned nibbles with its
 // min term taken from the activation sums), then every thread does 4 x 4 outputs with dot4. K step 128 keeps LDS near 20 KB (several workgroups per CU).
 // a0/a1/a2 = weight streams (as the matvec kernels), a3 = x int8 [T][K], a4 = x scale [T][K/32], a5 = x scale*sum [T][K/32],
@@ -29,6 +30,16 @@ uvec4 wld(uint r, uint c) { return uvec4(Wq[r * WS + 2 * c], Wq[r * WS + 2 * c +
 shared uvec4 Xq[BN * RS];
 shared float Wsc[BM][4];  // per 32 positions: weight scale (Q4_K d*sc, Q1/Q2 d)
 shared float Xd[BN][4];
+#if QT == 7
+#undef QT
+#define QT 4
+#define Q5K
+#endif
+#ifdef Q5K
+const uint QSTR = 10;
+#else
+const uint QSTR = 8;
+#endif
 #if QT == 4
 shared float Wmn[BM][4];  // Q4_K: dmin*m per 32
 shared float Xs[BN][4];
@@ -59,6 +70,9 @@ const uint NWI = BM * 4 / 256;
 struct WF {
 #if QT == 4
   uvec4 q[NWI], h[NWI];
+#ifdef Q5K
+  uvec4 qh[NWI];
+#endif
 #elif QT == 6
   uvec4 src[NWI], c[NWI], sc[NWI]; float d[NWI];
 #elif QT == 3
@@ -75,7 +89,10 @@ WF fetch_w(uint m0, uint st) {
     uint e = tid + 256 * t;
 #if QT == 4
     const uint NB = K / 256; uint r = e / 4, w = e % 4, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + st / 2;
-    f.q[t] = U4(pc.a0).v[blk * 8 + 4 * (st % 2) + w]; f.h[t] = U4(pc.a1).v[blk];
+    f.q[t] = U4(pc.a0).v[blk * QSTR + 4 * (st % 2) + w]; f.h[t] = U4(pc.a1).v[blk];
+#ifdef Q5K
+    f.qh[t] = U4(pc.a0).v[blk * QSTR + 8 + (w & 1u)];
+#endif
 #elif QT == 6
     const uint NB = K / 256; uint r = e / 4, lh = (e >> 1) & 1, sel = e & 1, row = min(m0 + r, pc.u0 - 1u), blk = row * NB + st / 2;
     uint qi = (blk * 4 + 2 * (st % 2) + lh) * 3;
@@ -110,7 +127,11 @@ void store_w(WF f, uint st) {
 #if QT == 4
     // qs uvec4 i = 4hf + w: low nibbles = positions 64j+16h.., high = +32 (j = i/2, h = i&1); item (r, w) also does scale w
     uint r = e / 4, w = e % 4, jl = w >> 1, h = w & 1;
-    wst(r, 4 * jl + h, f.q[t] & 0x0F0F0F0Fu); wst(r, 4 * jl + h + 2, (f.q[t] >> 4) & 0x0F0F0F0Fu);
+    uvec4 lo = f.q[t] & 0x0F0F0F0Fu, hi = (f.q[t] >> 4) & 0x0F0F0F0Fu;
+#ifdef Q5K
+    { uint jj = 2 * (st % 2) + jl; lo |= ((f.qh[t] >> (2 * jj)) & 0x01010101u) << 4; hi |= ((f.qh[t] >> (2 * jj + 1)) & 0x01010101u) << 4; }
+#endif
+    wst(r, 4 * jl + h, lo); wst(r, 4 * jl + h + 2, hi);
     vec2 dm = unpackHalf2x16(f.h[t].x), sm = scale_min(f.h[t], 4 * (st % 2) + w);
     Wsc[r][w] = dm.x * sm.x; Wmn[r][w] = dm.y * sm.y;
 #elif QT == 6
