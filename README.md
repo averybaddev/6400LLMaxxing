@@ -158,3 +158,6 @@ default greedy). Other `OURS_*` variables in `ours.cpp` are for testing and tuni
 `tools/quality.py` (wikitext KLD gate), `tools/check_all.sh` (all models, all paths vs llama.cpp),
 `tools/tune_matvec.py` / `tools/tune_verify.py` (per-model launch shapes in `models/tune/`). What is in `results/`:
 [`results/README.md`](results/README.md).
+
+## License
+MIT, see [`LICENSE`](LICENSE). Use it freely; keep the copyright notice.
