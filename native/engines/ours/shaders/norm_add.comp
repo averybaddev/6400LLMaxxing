@@ -1,10 +1,12 @@
 #version 460
 #include "common.glsl"
 layout(constant_id = 0) const uint D = 1536;
+layout(constant_id = 1) const uint QM = 0;  // prompt rows: then quantize the new x as quant_rows MODE QM - 1 (1: plain, 2: RMSNorm * a6)
 layout(local_size_x = 256) in;
 // Gemma 4 post-norm residual: row t (workgroup x) x[t] += RMSNorm(p[t]) * w, then x[t] *= f1 (f1 = 0: no scale).
-// a0 = x [T][D], a1 = p [T][D], a2 = w [D]; f0 = eps.
-shared float red[4];
+// a0 = x [T][D], a1 = p [T][D], a2 = w [D]; f0 = eps. QM > 0: also the int8 row for the next GEMM, bit for bit as quant_rows
+// on the new x: a3 = int8 [T][D], a4 = scale [T][D / 32], a5 = scale * sum [T][D / 32], a6 = norm weight (QM 2).
+shared float red[4], red2[4];
 void main() {
   uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
   F32 X = F32(pc.a0 + 4ul * D * t), P = F32(pc.a1 + 4ul * D * t), W = F32(pc.a2);
@@ -14,5 +16,36 @@ void main() {
   if (subgroupElect()) red[gl_SubgroupID] = ss;
   barrier();
   float sc = inversesqrt((red[0] + red[1] + red[2] + red[3]) / float(D) + pc.f0);
-  for (uint i = tid; i < D; i += 256) { float y = X.v[i] + P.v[i] * sc * W.v[i]; X.v[i] = pc.f1 != 0.0 ? y * pc.f1 : y; }
+  if (QM == 0u) {
+    for (uint i = tid; i < D; i += 256) { float y = X.v[i] + P.v[i] * sc * W.v[i]; X.v[i] = pc.f1 != 0.0 ? y * pc.f1 : y; }
+    return;
+  }
+  // as vec4 rows (quant_rows' layout): thread tid takes vec4 i = tid + 256 n
+  const uint NV = (D / 4 + 255) / 256;
+  V4 X4 = V4(pc.a0 + 4ul * D * t), P4 = V4(pc.a1 + 4ul * D * t), W4 = V4(pc.a2);
+  vec4 y[NV]; float s2 = 0.0;
+  for (uint n = 0; n < NV; n++) {
+    uint i = tid + 256 * n;
+    if (i < D / 4) { vec4 v = X4.v[i] + P4.v[i] * sc * W4.v[i]; y[n] = pc.f1 != 0.0 ? v * pc.f1 : v; X4.v[i] = y[n]; s2 += dot(y[n], y[n]); }
+  }
+  float qs = 1.0;
+  if (QM == 2u) {
+    s2 = subgroupAdd(s2);
+    if (subgroupElect()) red2[gl_SubgroupID] = s2;
+    barrier();
+    qs = inversesqrt((red2[0] + red2[1] + red2[2] + red2[3]) / float(D) + pc.f0);
+  }
+  U32 Q = U32(pc.a3); F32 Dd = F32(pc.a4), S = F32(pc.a5);
+  for (uint n = 0; n < NV; n++) {
+    uint i = tid + 256 * n;
+    if (i >= D / 4) break;  // D / 4 is a multiple of 8: whole 8-lane clusters leave together
+    vec4 v = y[n];
+    if (QM == 2u) v *= qs * V4(pc.a6).v[i];
+    vec4 a = abs(v);
+    float d = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8) / 127.0;
+    ivec4 q = ivec4(round(v * (d > 0.0 ? 1.0 / d : 0.0)));
+    Q.v[t * (D / 4) + i] = uint(q.x & 0xFF) | (uint(q.y & 0xFF) << 8) | (uint(q.z & 0xFF) << 16) | (uint(q.w & 0xFF) << 24);
+    int s = subgroupClusteredAdd(q.x + q.y + q.z + q.w, 8);
+    if ((i & 7u) == 0u) { Dd.v[t * (D / 32) + i / 8] = d; S.v[t * (D / 32) + i / 8] = d * float(s); }
+  }
 }

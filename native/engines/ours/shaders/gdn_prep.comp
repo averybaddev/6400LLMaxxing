@@ -6,7 +6,8 @@ layout(local_size_x = 256) in;
 // Gated DeltaNet, prompt rows: the per-token, per-head scalars gdn_scan would otherwise redo in every lane, in place.
 // Row t (workgroup x): q, k L2-normalized per 128-dim head (q also / sqrt(128)); beta_raw -> sigmoid; alpha_raw -> decay
 // exp(softplus(alpha + dt_bias) * A). a0 conv out [T][C], a1 beta_raw [T][NVH] (alpha_raw at a1 + u2 floats), a2 params
-// [dt_bias NVH | A NVH | ..]; f0 = eps.
+// [dt_bias NVH | A NVH | ..]; f0 = eps. The last row also writes the conv state (gdn_conv ran with u2 = 1): a6 conv input
+// [T][CD], a8 conv state [CD][3]; u0 = T.
 void main() {
   const uint KD = 128 * NKH, C = 2 * KD + 128 * NVH;
   uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
@@ -15,6 +16,11 @@ void main() {
     vec4 v = X.v[t * (C / 4) + i];
     v *= inversesqrt(subgroupClusteredAdd(dot(v, v), 32) + pc.f0) * (i < KD / 4 ? 0.08838834764831845 : 1.0);
     X.v[t * (C / 4) + i] = v;
+  }
+  if (t + 1 == pc.u0) for (uint c = tid; c < C; c += 256) {  // new state: inputs T-3 .. T-1 (older ones from the old state)
+    float v[3];
+    for (uint j = 0; j < 3; j++) v[j] = t + j >= 2 ? F32(pc.a6).v[(t + j - 2) * C + c] : F32(pc.a8).v[c * 3 + t + j + 1];
+    for (uint j = 0; j < 3; j++) F32(pc.a8).v[c * 3 + j] = v[j];
   }
   if (tid < NVH) {
     float a = BA.v[pc.u2 + t * NVH + tid] + P.v[tid];

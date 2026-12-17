@@ -2,15 +2,17 @@
 #include "common.glsl"
 layout(local_size_x = 256) in;
 // Gated DeltaNet (Qwen3.5 linear attention), step 1: causal depthwise conv (4 taps) + SiLU per channel, over T tokens.
-// a0 in [T][C], a1 taps [C][4] (tap 0 = oldest input), a2 state [C][3] (the last 3 inputs, oldest first; updated),
-// a3 out [T][C]. u0 = C, u1 = T, u2 = 1: leave the state as it was (verify pass; commit_cb replays the accepted rows).
+// Workgroup y = block of 16 tokens (prompts: token-parallel). a0 in [T][C], a1 taps [C][4] (tap 0 = oldest input), a2
+// state [C][3] (the last 3 inputs, oldest first), a3 out [T][C]. u0 = C, u1 = T, u2 = 0: update the state (one block only,
+// T <= 16: decode / commit replay); 1: leave it (verify pass; prompts: gdn_prep writes it after all blocks have read it).
 void main() {
-  uint c = gl_GlobalInvocationID.x, C = pc.u0;
+  uint c = gl_GlobalInvocationID.x, C = pc.u0, t0 = gl_WorkGroupID.y * 16, t1 = min(t0 + 16, pc.u1);
   if (c >= C) return;
   F32 X = F32(pc.a0), W = F32(pc.a1), S = F32(pc.a2), O = F32(pc.a3);
-  float w0 = W.v[c * 4], w1 = W.v[c * 4 + 1], w2 = W.v[c * 4 + 2], w3 = W.v[c * 4 + 3];
-  float s0 = S.v[c * 3], s1 = S.v[c * 3 + 1], s2 = S.v[c * 3 + 2];
-  for (uint t = 0; t < pc.u1; t++) {
+  float w0 = W.v[c * 4], w1 = W.v[c * 4 + 1], w2 = W.v[c * 4 + 2], w3 = W.v[c * 4 + 3], s[3];
+  for (uint j = 0; j < 3; j++) s[j] = t0 + j >= 3 ? X.v[(t0 + j - 3) * C + c] : S.v[c * 3 + t0 + j];  // inputs t0-3 .. t0-1
+  float s0 = s[0], s1 = s[1], s2 = s[2];
+  for (uint t = t0; t < t1; t++) {
     float x = X.v[t * C + c], y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
     O.v[t * C + c] = y / (1.0 + exp(-y));
     s0 = s1; s1 = s2; s2 = x;

@@ -671,6 +671,12 @@ struct Engine {
   void norm_add(uint64_t p, uint64_t w, float scale, uint32_t T, uint64_t X = 0) {  // X (PX) += RMSNorm(p) * w, then * scale (0: none)
     PC n{}; n.a[0] = X ? X : PX; n.a[1] = p; n.a[2] = w; n.f0 = eps; n.f1 = scale; dispatch("norm_add", T, n);
   }
+  // norm_add on the prompt rows (PX), then their int8 form for the next GEMM, as quant(D, 1, PX, qw) (qw = 0: quant(D, 0, PX))
+  void norm_addq(uint64_t p, uint64_t w, float scale, uint32_t T, uint64_t qw) {
+    const std::string k = qw ? "norm_add_q2" : "norm_add_q1";
+    if (!P.count(k)) P[k] = pipe("norm_add", {D, qw ? 2u : 1u});
+    PC n{}; n.a[0] = PX; n.a[1] = p; n.a[2] = w; n.a[3] = PQ8; n.a[4] = PD8; n.a[5] = PS8; n.a[6] = qw; n.f0 = eps; n.f1 = scale; dispatch(k, T, n);
+  }
   // One layer over T rows by batched matvecs: activations at X, per-layer inputs at PLEb ([T][NL][PLD]); positions state[1] + t
   // (or the row table, mx "_m").
   void gemma_layer(uint32_t l, uint32_t T, const std::string& mx, uint64_t X, uint64_t PLEb) {
@@ -943,9 +949,10 @@ struct Engine {
       quant(D, 1, PX, y.attn_norm, T); barrier();
       if (y.lin) {  // DeltaNet over the micro-batch: projections, conv, the recurrence token by token in one dispatch
         gemm(y.qkv, false, T, PG, CD); gemm(y.z, false, T, PQ, VD); gemm(y.beta, false, T, PB, NVH); gemm(y.alpha, false, T, PB + (uint64_t)UB * NVH * 4, NVH); barrier();
-        PC c{}; c.a[0] = PG; c.a[1] = y.conv_w; c.a[2] = convst.addr + (uint64_t)y.li * CD * 3 * 4; c.a[3] = PU; c.u0 = CD; c.u1 = T;
-        dispatch("gdn_conv", (CD + 255) / 256, c); barrier();
+        PC c{}; c.a[0] = PG; c.a[1] = y.conv_w; c.a[2] = convst.addr + (uint64_t)y.li * CD * 3 * 4; c.a[3] = PU; c.u0 = CD; c.u1 = T; c.u2 = 1;
+        dispatch("gdn_conv", (CD + 255) / 256, c, (T + 15) / 16); barrier();
         PC st{}; st.a[0] = PU; st.a[1] = PB; st.a[2] = y.gp; st.a[3] = PQ; st.a[4] = ssm.addr + (uint64_t)y.li * NVH * 128 * 128 * 4; st.a[5] = PATT; st.u0 = T; st.u2 = UB * NVH; st.f0 = eps;
+        st.a[6] = PG; st.a[8] = c.a[2];  // gdn_prep writes the conv state
         dispatch("gdn_prep", T, st); barrier();
         dispatch("gdn_scan", NVH * 16, st); barrier();  // 16 waves per head, 8 columns each
         quant(VD, 4, PATT, PQ, T, false, 0, 0, y.gp + 2 * NVH * 4); barrier();  // gated RMS norm, then int8
@@ -1015,7 +1022,7 @@ struct Engine {
     uint32_t lend = NL; while (!allrows && lend > 0 && !L[lend - 1].haskv) lend--;
     for (uint32_t l = 0; l < lend; l++) pf_run([&] {
       const Layer& y = L[l]; const std::string h = y.swa ? "s" : "f"; const uint32_t QD = NH * y.hd;
-      quant(D, 1, PX, y.attn_norm, T); barrier();
+      if (l == 0) { quant(D, 1, PX, y.attn_norm, T); barrier(); }  // later layers: fused into the previous layer's last norm_add
       gemm(y.q, false, T, PQ, QD); if (y.haskv) { gemm(y.k, false, T, PK, NKV * y.hd); gemm(y.v, false, T, PV, NKV * y.hd); } barrier();
       PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = y.kk; r.a[6] = y.vv;
       r.a[8] = y.swa ? rope_s : rope_a; r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = 1 | 2 | 4; r.f0 = eps; r.f1 = 1.0f;
@@ -1024,17 +1031,16 @@ struct Engine {
         dispatch("attn_pf_" + h, NKV, a, (T + PFQB(y.hd) - 1) / PFQB(y.hd)); barrier(); }
       quant(QD, 0, PATT, 0, T); barrier();
       gemm(y.o, false, T, PT, D); barrier();
-      norm_add(PT, y.post_attn, 0, T); barrier();
-      quant(D, 1, PX, y.ffn_norm, T); barrier();
+      norm_addq(PT, y.post_attn, 0, T, y.ffn_norm); barrier();
       gemm(y.gate, false, T, PG, y.F); gemm(y.up, false, T, PU, y.F); barrier();
       quant(y.F, 3, PG, PU, T); barrier();
       gemm(y.down, false, T, PT, D); barrier();
-      norm_add(PT, y.post_ffn, 0, T); barrier();
-      quant(D, 0, PX, 0, T); barrier();
+      norm_addq(PT, y.post_ffn, 0, T, 0); barrier();
       gemm(y.igate, false, T, PGT, PLD); barrier();
       quant(PLD, 3, PGT, PPLE + (uint64_t)l * PLD * 4, T, false, NL * PLD); barrier();
       gemm(y.iproj, false, T, PT, D); barrier();
-      norm_add(PT, y.post_ple, y.oscale, T); barrier();
+      if (l + 1 < lend) norm_addq(PT, y.post_ple, y.oscale, T, L[l + 1].attn_norm); else norm_add(PT, y.post_ple, y.oscale, T);
+      barrier();
     }, false);
     if (last) pf_run([&] {
       uint32_t pl = p0 + T - 1; set_state(&pl, 1, 1);  // argmax records the next token at p0 + T and advances pos
