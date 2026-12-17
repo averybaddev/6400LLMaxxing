@@ -4,11 +4,14 @@
 //   ours-server serve <model.gguf> [--host 127.0.0.1] [--port 8090] [--spec 0-3] [--draft D.gguf] [--alias name]
 //   (--spec default: 1 n-gram, or 3 n-gram + draft model when --draft is given)
 //   [--mtp drafter.gguf]: Gemma 4's MTP drafter as a draft source too (with --spec 1 or 3)
+//   [--cache-ram MiB] (default 8192, -1: no limit, 0: off; as llama-server): a sequence whose KV pages are taken, or whose
+//   slot goes to another prompt, is kept in host RAM; a later prompt that continues it gets it back instead of a prefill
 //   [--reasoning-format deepseek|none] (default deepseek: a <think> block goes to reasoning_content, as llama-server does)
 //   [--mmproj file.gguf] [--mmproj-threads 6] [--image-min-tokens N] [--image-max-tokens N]: image input (chat content parts {"type": "image_url", "image_url": {"url":
 //   "data:image/...;base64,..."}}), encoded by llama.cpp's mtmd on the CPU (the card keeps its memory for the text model)
 //   [--parallel N] (default 1) generations at once, each up to the context (OURS_CTX), sharing one KV pool: [--kv-pool tokens]
-//   (default N x context, capped by free VRAM). Their decode steps run as one batched pass; speculation only while one runs.
+//   (default N x context, capped by free VRAM). Their decode steps run as one batched pass, with a few n-gram /
+//   MTP draft tokens per slot riding along (up to 8 rows a pass).
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions (stream or not), POST /completion
 // (llama-server's own: prompt as a string or token ids, n_predict, cache_prompt, ignore_eos; its response and timings).
 // Sampling as llama-server: request fields temperature / top_k / top_p / min_p / seed, defaults from the command line
@@ -238,7 +241,7 @@ static size_t utf8_whole(const std::string& s) {
 }
 
 static int serve(Engine& e, int argc, char** argv) {
-  std::string host = "127.0.0.1", alias = e.name, draft, rformat = "deepseek", mmproj; int port = 8090; int spec = -1, mm_threads = 6, img_min = -1, img_max = -1;  // 6: llama-server's default (physical cores)
+  std::string host = "127.0.0.1", alias = e.name, draft, rformat = "deepseek", mmproj; int port = 8090; int spec = -1, mm_threads = 6, img_min = -1, img_max = -1; long long cache_ram = 8192;  // 6: llama-server's default (physical cores)
   double d_temp = 0.8, d_top_p = 0.95, d_min_p = 0.05; int d_top_k = 40; long long d_seed = -1;  // llama-server's defaults
   // as llama-server: the model's own recommendations (GGUF general.sampling.*) replace those defaults; the command line wins
   auto meta = [&](const char* k, double& v) { auto it = e.g.num.find(std::string("general.sampling.") + k); if (it != e.g.num.end()) v = it->second; };
@@ -250,6 +253,7 @@ static int serve(Engine& e, int argc, char** argv) {
     else if (k == "--parallel" || k == "--kv-pool" || k == "--mtp") {}  // read at load (main)
     else if (k == "--mmproj") mmproj = v; else if (k == "--mmproj-threads") mm_threads = std::max(1, atoi(v.c_str()));
     else if (k == "--image-min-tokens") img_min = atoi(v.c_str()); else if (k == "--image-max-tokens") img_max = atoi(v.c_str());
+    else if (k == "--cache-ram" || k == "-cram") cache_ram = atoll(v.c_str());
     else if (k == "--temp" || k == "--temperature") d_temp = atof(v.c_str()); else if (k == "--top-p") d_top_p = atof(v.c_str());
     else if (k == "--top-k") d_top_k = atoi(v.c_str()); else if (k == "--min-p") d_min_p = atof(v.c_str()); else if (k == "--seed") d_seed = atoll(v.c_str());
     else if (k == "--reasoning-format") { rformat = v; if (v != "deepseek" && v != "none" && v != "auto") die("--reasoning-format: deepseek, auto or none"); }
@@ -271,10 +275,14 @@ static int serve(Engine& e, int argc, char** argv) {
   if (spec) {  // pass costs measured now, not inside the first request (on slot 0's pages, given back after)
     if (!S.reserve(0, Engine::VMAX + 1)) die("KV pool too small");
     G.calibrate(0, 0, 1); e.release(0, 0);
-    for (auto& g : gens) { std::copy(G.cost, G.cost + Engine::VMAX + 1, g->cost); std::copy(G.alpha, G.alpha + 8, g->alpha); g->dcost = G.dcost; }
+    for (auto& g : gens) { std::copy(G.cost, G.cost + Engine::VMAX + 1, g->cost); std::copy(G.xcost, G.xcost + Engine::VMAX + 1, g->xcost); std::copy(G.alpha, G.alpha + 8, g->alpha); g->dcost = G.dcost; g->mcost = G.mcost; }
   }
-  for (uint32_t T = 2; T <= e.NSLOT; T++) e.verify_cb(T, true);  // multi-slot passes recorded (and their pipelines built) now
+  // multi-slot passes recorded (and their pipelines built) now, both forms (exact: with a greedy generation in the pass), and
+  // timed: up to 8 rows (every slot's token and its drafts; not Qwen3.5)
+  if (e.NSLOT > 1) { if (spec && !e.hybrid) S.calibrate_multi(std::min(Engine::VMAX, std::max(e.NSLOT, 8u))); else for (uint32_t T = 2; T <= e.NSLOT; T++) for (int x = 0; x < 2; x++) e.multi_cb(T, x); }
   S.drop = [&](uint32_t s) { gens[s]->forget(); };
+  S.park = [&](uint32_t s, Parked& p) { return gens[s]->park_save(p); };
+  S.park_cap = cache_ram < 0 ? SIZE_MAX : (size_t)cache_ram << 20;  // MiB, as llama-server (-1: no limit, 0: off)
   S.cached = [&](uint32_t s, const std::vector<int32_t>& p) { return gens[s]->cached(p); };
   S.start();
   httplib::Server srv;

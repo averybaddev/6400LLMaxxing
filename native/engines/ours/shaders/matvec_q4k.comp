@@ -40,9 +40,10 @@ vec2 scale_min(uvec4 h, uint s) {
 }
 float chunk(uvec4 lo, uvec4 hi, uvec4 h, uint j, vec4 xl[4], vec4 xh[4], float sl, float sh) {
   vec2 dm = unpackHalf2x16(h.x), a = scale_min(h, 2 * j), b = scale_min(h, 2 * j + 1);
-  float dl = 0.0, dh = 0.0;
+  precise float dl = 0.0, dh = 0.0;
   for (uint c = 0; c < 4; c++) { dl += dot(b4(lo[c]), xl[c]); dh += dot(b4(hi[c]), xh[c]); }
-  return dm.x * (a.x * dl + b.x * dh) - dm.y * (a.y * sl + b.y * sh);
+  precise float r = dm.x * (a.x * dl + b.x * dh) - dm.y * (a.y * sl + b.y * sh);
+  return r;
 }
 #ifdef Q8
 // int8 input: a chunk's weights are decoded once (nibbles, scale products), then applied to each input column.
@@ -57,7 +58,8 @@ float apply8(W8 w, uint x4, uint col) {  // x4 = first word of the 16 low-nibble
   uvec4 xl = xq4[v], xh = xq4[v + 2];
   int il = 0, ih = 0;
   for (uint c = 0; c < 4; c++) { il = dotPacked4x8AccSatEXT(int(w.lo[c]), int(xl[c]), il); ih = dotPacked4x8AccSatEXT(int(w.hi[c]), int(xh[c]), ih); }
-  return w.s.x * xd[pd] * float(il) + w.s.y * xd[pd + 1] * float(ih) - w.s.z * xs16[p16] - w.s.w * xs16[p16 + 2];
+  precise float r = w.s.x * xd[pd] * float(il) + w.s.y * xd[pd + 1] * float(ih) - w.s.z * xs16[p16] - w.s.w * xs16[p16 + 2];
+  return r;
 }
 #endif
 
@@ -71,7 +73,7 @@ void main() {
   for (uint rbi = 0; rbi < RB; rbi++) {
     uint row0 = ((rb * RB + rbi) * (WG / TPR) + tid / TPR) * NR;
     U4 Q = U4(pc.a0), H = U4(pc.a1), Q2 = U4(pc.a2), H2 = U4(pc.a3);
-    float acc[NR * CPG], acc2[NR * CPG];
+    precise float acc[NR * CPG], acc2[NR * CPG];  // precise: decode and batched passes round alike
     for (uint r = 0; r < NR * CPG; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
     for (uint c = lane; c < CH; c += TPR) {
       uint lb = c >> 3, b = B0 + lb, i = c & 7, j = i >> 1, x4 = (lb * 256 + 64 * j + 16 * (i & 1)) / 4;

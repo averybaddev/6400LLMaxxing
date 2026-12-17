@@ -37,7 +37,7 @@ W3 dec3(uvec4 A, uvec4 B, uvec4 C, uvec4 h, uint u) {
   return w;
 }
 float apply3(W3 w, uint x4, uint col) {  // x4 = first word of unit's group (0, 0) in the slice
-  float tot = 0.0;
+  precise float tot = 0.0;
   for (uint g = 0; g < 8; g++) {
     uint xw = x4 + 32 * (g >> 2) + 8 * (g & 3u); uvec4 xv = xq4[(col * XW + xw) / 4];
     int iq = 0;
@@ -57,7 +57,7 @@ void main() {
   for (uint rbi = 0; rbi < RB; rbi++) {
     uint row0 = ((rb * RB + rbi) * (WG / TPR) + tid / TPR) * NR;
     U4 Q = U4(pc.a0), H = U4(pc.a1), Q2 = U4(pc.a2), H2 = U4(pc.a3);
-    float acc[NR * CPG], acc2[NR * CPG];
+    precise float acc[NR * CPG], acc2[NR * CPG];  // precise: decode and batched passes round alike
     for (uint r = 0; r < NR * CPG; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
     for (uint c = lane; c < CH; c += TPR) {
       uint lb = c >> 1, b = B0 + lb, u = c & 1, x4 = (lb * 256 + 16 * u) / 4;

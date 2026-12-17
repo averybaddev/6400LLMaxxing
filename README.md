@@ -125,8 +125,12 @@ Prompts skip the work of the KV-sharing layers for all rows but the last (as lla
 | | code edit | summarize | story |
 |---|---|---|---|
 | E2B, llama.cpp plain / with MTP (`--spec-draft-n-max 2`, its best) | 60 / 89 | 61 / 107 | 61 / 81 |
-| **E2B, ours plain / with MTP** | 66 / **129** | 68 / **200** | 68 / **127** |
-| E4B, ours plain / with MTP | 37 / 98-122 | 38 / 87-111 | 38 / 60-63 |
+| **E2B, ours plain / with MTP** | 66 / **126** | 68 / **172** | 68 / **116** |
+| E4B, ours plain / with MTP | 37 / 92 | 38 / 84 | 38 / 60 |
+
+Since 2026-12-17 greedy output is bit for bit plain decoding (draft checks run on the decode step's matvec settings),
+which costs up to ~14% here (before: E2B 129 / 200 / 127, E4B 98-122 / 87-111 / 60-63); sampled requests keep the faster
+settings.
 
 Sampled (temperature 1): E2B 60 -> 124 / 139 / 102. The drafter reads the target's KV cache; its drafts match llama.cpp's
 token for token where both engines have the same text, and every emitted token is the target's own pick
@@ -163,7 +167,9 @@ build/native/engines/ours/ours-server serve <model.gguf> --port 8090    # OpenAI
 ## Settings
 `OURS_CTX` (context per user, default 4096), `OURS_KV8=1` (int8 KV cache, half the memory), `OURS_DRAFT_MODEL` (draft
 model for `gen` spec 2/3), `OURS_TEMP` / `OURS_TOP_P` / `OURS_TOP_K` / `OURS_MIN_P` / `OURS_SEED` (sampling for `gen`,
-default greedy). Other `OURS_*` variables in `ours.cpp` are for testing and tuning.
+default greedy). Other `OURS_*` variables in `ours.cpp` are for testing and tuning (e.g. `OURS_EXACT=1` with `check`:
+verify passes in the exact form, Gemma rows bit for bit decode; `OURS_LDUMP=file`: logits rows; `ours pfsplit <model> <n>
+<piece>`: a prompt in pieces gives the same last logits; `OURS_NOSHARED=1`: no drafts in shared passes).
 
 ## Tools and results
 `tools/bench.py` (harness: cooldown, 5 reps, telemetry), `tools/spec_bench.py`, `tools/server_bench.py`, `tools/parallel_bench.py`,

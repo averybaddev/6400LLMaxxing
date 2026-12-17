@@ -11,6 +11,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -181,7 +182,8 @@ struct Engine {
   } mt;
   // PHN: the target's final-norm rows of its last pass ([VMAX][D], MTP only). npass counts passes that write it; slot s's
   // rows are current while hpass[s] == npass, its last token's row is hrow[s] (-1: unknown, a verify pass).
-  uint64_t PHN = 0, npass = 0; std::vector<uint64_t> hpass; std::vector<int32_t> hrow;
+  // hbase[s]: the first row of slot s's group in the last multi pass (0 otherwise): a kept draft's row is hbase + accepted
+  uint64_t PHN = 0, npass = 0; std::vector<uint64_t> hpass; std::vector<int32_t> hrow, hbase;
   bool hybrid = false; uint32_t NROT = 0, NKH = 0, NVH = 0, KD = 0, VD = 0, CD = 0, NATT = 0, NLIN = 0;
   Buf ssm{}, convst{}; uint64_t lqkv = 0, lconv = 0, lz = 0, lba = 0, lout = 0;
   Gguf g; Buf weights, kv, act, host, rb; uint32_t maxctx; std::string name;
@@ -498,7 +500,7 @@ struct Engine {
     XO = maxctx + 8 + VMAX; host = alloc(NV * 4 + (size_t)(XO + 49 + NSLOT * NPMAX) * 4, BAR);
     logits_a = host.addr; logits = (float*)host.map; state_a = host.addr + NV * 4; state = (uint32_t*)(host.map + NV * 4);
     vout_a = state_a + (maxctx + 8) * 4; vout = state + maxctx + 8;  // verify: argmax per row
-    spg.assign(NSLOT, {}); ptdirty.assign(NSLOT, false); freep.clear(); hpass.assign(NSLOT, ~0ull); hrow.assign(NSLOT, -1);
+    spg.assign(NSLOT, {}); ptdirty.assign(NSLOT, false); freep.clear(); hpass.assign(NSLOT, ~0ull); hrow.assign(NSLOT, -1); hbase.assign(NSLOT, 0);
     for (uint32_t p = NPAGES; p-- > 0;) freep.push_back(p);
     if (NSLOT == 1) reserve(0, maxctx);  // the tools: one sequence, pages in order
     memset(state, 0, (size_t)(XO + 49 + NSLOT * NPMAX) * 4);  // nothing has run on the GPU yet: CPU writes are safe here
@@ -763,7 +765,7 @@ struct Engine {
     VK(vkQueueWaitIdle(queue));
     passed(cur_slot, 0);
   }
-  void passed(uint32_t s, int32_t row) { npass++; hpass[s] = npass; hrow[s] = row; }  // a pass wrote PHN (see hrow)
+  void passed(uint32_t s, int32_t row) { npass++; hpass[s] = npass; hrow[s] = row; hbase[s] = 0; }  // a pass wrote PHN (see hrow)
   // Sets the input token and position through the GPU, never by CPU writes into memory the GPU also writes: a CPU write
   // can be shadowed by a stale GPU L2 line from the previous step's argmax (seen as rare nondeterminism and NaN chunks).
   VkCommandPool spool = VK_NULL_HANDLE; VkCommandBuffer scb;
@@ -874,6 +876,51 @@ struct Engine {
     }
   }
   VkQueryPool pfqp = VK_NULL_HANDLE; std::map<std::string, double> pfprof;
+  // ---- Host-RAM prompt cache (server --cache-ram): a slot's KV pages (and, Qwen3.5, the recurrent state) to host memory and
+  // back, through a staging buffer in system RAM. Per layer K / V: [NKV][NCELL][bytes per cell] (int8 KV: then the scales,
+  // [NKV][NCELL][HD / 32] f16; shaders/kv.glsl).
+  Buf pstage{};
+  template <class F> void kv_regions(F f) const {  // f(buffer offset of the region, bytes per cell) for every KV region
+    auto one = [&](uint64_t base, uint32_t hd) {
+      if (!kv8) { f(base - kv.addr, (size_t)hd * 2); return; }
+      f(base - kv.addr, (size_t)hd); f(base - kv.addr + (uint64_t)NKV * NCELL * hd, (size_t)hd / 32 * 2);
+    };
+    if (gemma) { for (auto& y : L) if (y.haskv) { one(y.kk, y.hd); one(y.vv, y.hd); } return; }
+    const uint64_t kvl = kvbytes();
+    for (uint32_t i = 0; i < NATT; i++) { one(kv.addr + 2 * i * kvl, HD); one(kv.addr + (2 * i + 1) * kvl, HD); }
+  }
+  size_t park_bytes(uint32_t npos) const {  // host bytes for positions < npos (whole pages), plus the recurrent state
+    const size_t np = (npos + PAGE - 1) / PAGE; size_t n = 0;
+    kv_regions([&](uint64_t, size_t bpc) { n += np * NKV * PAGE * bpc; });
+    return n + (hybrid ? ssm.size + convst.size : 0);
+  }
+  // slot s's pages of positions < npos (reserved) <-> host (park_bytes(npos) bytes)
+  void park_copy(uint32_t s, uint32_t npos, uint8_t* host, bool save) {
+    const size_t np = (npos + PAGE - 1) / PAGE, total = park_bytes(npos);
+    if (spg[s].size() < np) die("park_copy: pages not reserved");
+    if (pstage.size < total) { if (pstage.size) { VK(vkQueueWaitIdle(queue)); vkDestroyBuffer(dev, pstage.b, nullptr); vkFreeMemory(dev, pstage.m, nullptr); } pstage = alloc(total, SYS); }
+    std::vector<VkBufferCopy> rg; size_t off = 0;
+    kv_regions([&](uint64_t base, size_t bpc) {
+      for (uint32_t h = 0; h < NKV; h++) for (size_t i = 0; i < np; i++) {
+        const VkDeviceSize a = base + ((uint64_t)h * NCELL + (uint64_t)spg[s][i] * PAGE) * bpc, w = PAGE * bpc;
+        rg.push_back(save ? VkBufferCopy{a, off, w} : VkBufferCopy{off, a, w}); off += w;
+      }
+    });
+    if (!save) memcpy(pstage.map, host, total);
+    pf_run([&] {
+      VkMemoryBarrier b0{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b0, 0, nullptr, 0, nullptr);
+      if (save) vkCmdCopyBuffer(cb, kv.b, pstage.b, rg.size(), rg.data()); else vkCmdCopyBuffer(cb, pstage.b, kv.b, rg.size(), rg.data());
+      if (hybrid) {
+        VkBufferCopy a{0, off, ssm.size}, b{0, off + ssm.size, convst.size}, a2{off, 0, ssm.size}, b2{off + ssm.size, 0, convst.size};
+        if (save) { vkCmdCopyBuffer(cb, ssm.b, pstage.b, 1, &a); vkCmdCopyBuffer(cb, convst.b, pstage.b, 1, &b); }
+        else { vkCmdCopyBuffer(cb, pstage.b, ssm.b, 1, &a2); vkCmdCopyBuffer(cb, pstage.b, convst.b, 1, &b2); }
+      }
+      VkMemoryBarrier b1{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT};
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b1, 0, nullptr, 0, nullptr);
+    });
+    if (save) memcpy(host, pstage.map, total);
+  }
   // Prefill tokens at positions p0.. (one micro-batch, T <= UB). last: then LM head + argmax on the last row, so decode
   // steps() continue from position p0 + T exactly as after feed().
   void prefill_ub(const int32_t* toks, uint32_t T, uint32_t p0, bool last) {
@@ -1031,22 +1078,35 @@ struct Engine {
   // ---- Speculative decoding (Step 4): verify up to VMAX tokens in one pass ----
   // Batched matvec: NC input columns (tokens) per weight read. Input [NC][K], output [NC][rows] (see matvec shaders).
   static constexpr uint32_t VMAX = 16;
+  // exact (Gemma): batched passes use the one-column (decode) configuration for every column count, so each column runs the
+  // decode step's math (the low-bit matvec adds without contraction): greedy output does not depend on drafting or batching
+  bool exact = false;
   // Input: the last quant(..., s16 = true) (PQ8 / PD8 / PS16), so norms and SiLU are already applied.
   void mvb(const Mat& m, int mode, uint64_t out, uint32_t nc, const Mat* m2 = nullptr) {
-    std::string k = key(m.type, m.K, mode), kb = k + "_n" + std::to_string(nc);  // (pipeline key; gmax is fixed per kind and nc)
+    const bool ex = exact && gemma && nc > 1;
+    std::string k = key(m.type, m.K, mode), kb = k + (ex ? "_x" : "_n") + std::to_string(nc);  // (pipeline key; gmax is fixed per kind and nc)
     Cfg c = cfg[k];
     std::string k8 = k + "_n8";
-    if (vcfg.count(kb)) c = vcfg[kb];
-    else if (nc > 8 && vcfg.count(k8)) c = vcfg[k8];  // > 8 tokens run as groups of 8 in the kernel
-    else if (nc > 2) { c.tpr = 8; c.nr = 1; }  // untuned default: 8 lanes per row share each input read (LDS broadcast)
+    auto pick = [&](uint32_t n, Cfg& cc) {
+      if (vcfg.count(k + "_n" + std::to_string(n))) cc = vcfg[k + "_n" + std::to_string(n)];
+      else if (n > 8 && vcfg.count(k8)) cc = vcfg[k8];  // > 8 tokens run as groups of 8 in the kernel
+      else if (n > 2) { cc.tpr = 8; cc.nr = 1; }  // untuned default: 8 lanes per row share each input read (LDS broadcast)
+    };
     // LDS holds the int8 input of all columns (K / KS * 11/8 bytes each): split K further for add-out kinds to keep it small
     // LDS: up to 16 input columns in one group if they fit in 60 KB (one weight pass), else groups of 8 (two passes)
-    uint32_t gmax = nc > 8 && 16 * m.K / c.ks * 11 / 8 <= 61440 ? 16 : 8;
-    if (getenv("OURS_GMAX")) gmax = atoi(getenv("OURS_GMAX"));
-    auto lds = [&] { return std::min(nc, gmax) * m.K / c.ks * 11 / 8; };  // plain outputs (Gemma) split only past the LDS size
-    while (((mode == 1 && lds() > (gmax > 8 ? 61440u : 32768u)) || (mode == 0 && lds() > 61440u)) && m.K % (256 * c.ks * 2) == 0 && c.ks * 2 * nc <= 64) c.ks *= 2;
+    auto split = [&](Cfg& cc, uint32_t n) {  // the K split and LDS group for n columns
+      uint32_t gm = n > 8 && 16 * m.K / cc.ks * 11 / 8 <= 61440 ? 16 : 8;
+      if (getenv("OURS_GMAX")) gm = atoi(getenv("OURS_GMAX"));
+      auto lds = [&] { return std::min(n, gm) * m.K / cc.ks * 11 / 8; };  // plain outputs (Gemma) split only past the LDS size
+      while (((mode == 1 && lds() > (gm > 8 ? 61440u : 32768u)) || (mode == 0 && lds() > 61440u)) && m.K % (256 * cc.ks * 2) == 0 && cc.ks * 2 * n <= 64) cc.ks *= 2;
+      return gm;
+    };
+    Cfg c1 = c; pick(1, c1); split(c1, 1); pick(nc, c); uint32_t gmax = split(c, nc);
     if (getenv("OURS_VNR")) c.nr = atoi(getenv("OURS_VNR"));
     if (getenv("OURS_VTPR")) c.tpr = atoi(getenv("OURS_VTPR"));
+    // exact: a column's sum depends on the lanes per row and the K split only: those of the one-column (decode) configuration;
+    // rows per thread / per workgroup stay the batched ones; columns per LDS group as they fit (no effect on a column's math)
+    if (ex) { c.tpr = c1.tpr; c.ks = c1.ks; gmax = 1; while (gmax < 16 && gmax < nc && 2 * gmax * m.K / c.ks * 11 / 8 <= 61440) gmax *= 2; }
     if (!P.count(kb)) {
       std::string ty = k.substr(0, 3);
       P[kb] = pipe("matvec_" + ty + "_t" + std::to_string(c.tpr) + (ty[2] == 'k' ? "_q8" : ""), {c.wg, m.K, 0, c.nr, false, mode == 2, mode == 1, c.ks, c.rb, nc, true, gmax});
@@ -1069,7 +1129,7 @@ struct Engine {
   // multi: rows are separate sequences (one decode step each for several slots): token, position and slot per row from the
   // row table (see multi()), attention per row in its own slot's pages.
   VkCommandBuffer verify_cb(uint32_t T, bool multi = false) {
-    const uint32_t key = T | (multi ? 256u : 0u);
+    const uint32_t key = T | (multi ? 256u : 0u) | (exact && gemma ? 512u : 0u);
     if (vcb.count(key)) return vcb[key];
     if (!q8) die("verify needs the int8 matvec path");
     if (multi && hybrid) die("multi-slot passes are not supported for Qwen3.5");
@@ -1172,9 +1232,11 @@ struct Engine {
   // One decode step for several slots at once (each weight read once for all of them): row t = {token, position, slot}
   // (pages already reserved). Returns the greedy pick per row (vout); rows with logits[t] set also get their logits copied
   // to their slot's area (logits_now()'s).
-  const uint32_t* multi(const std::vector<uint32_t>& rows, const std::vector<bool>& logits) {
+  VkCommandBuffer multi_cb(uint32_t T, bool ex) { exact = ex; VkCommandBuffer c = verify_cb(T, true); exact = false; return c; }  // (recorded ahead)
+  // ex: exact (Gemma: a greedy row is in the pass, every row rounds as its decode step)
+  const uint32_t* multi(const std::vector<uint32_t>& rows, const std::vector<bool>& logits, bool ex = false) {
     const uint32_t T = rows.size() / 3; if (T < 2 || T > VMAX) die("multi: 2 to VMAX rows");
-    VkCommandBuffer c = verify_cb(T, true);
+    exact = ex; VkCommandBuffer c = verify_cb(T, true); exact = false;
     pfl_init();
     if (!vpool) {
       VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -1191,7 +1253,11 @@ struct Engine {
     VK(vkEndCommandBuffer(scb_v));
     VK(vkResetCommandBuffer(mpost, 0)); VK(vkBeginCommandBuffer(mpost, &bi));
     std::vector<VkBufferCopy> cp;
-    for (uint32_t t = 0; t < T; t++) if (logits[t]) cp.push_back({PLOG - pf.addr + (VkDeviceSize)t * NV * 4, slot_rows(rows[3 * t + 2]), (VkDeviceSize)NV * 4});
+    // a slot's rows are consecutive (its token, then its drafts): row r of its group to its logits row r
+    for (uint32_t t = 0, r = 0; t < T; t++) {
+      r = t && rows[3 * t + 2] == rows[3 * t - 1] ? r + 1 : 0;
+      if (logits[t]) cp.push_back({PLOG - pf.addr + (VkDeviceSize)t * NV * 4, slot_rows(rows[3 * t + 2]) + (VkDeviceSize)r * NV * 4, (VkDeviceSize)NV * 4});
+    }
     VkMemoryBarrier b1{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
     vkCmdPipelineBarrier(mpost, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b1, 0, nullptr, 0, nullptr);
     if (!cp.empty()) vkCmdCopyBuffer(mpost, pf.b, pfl.b, cp.size(), cp.data());
@@ -1201,7 +1267,8 @@ struct Engine {
     VkCommandBuffer all[3] = {scb_v, c, mpost};
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 3; si.pCommandBuffers = all;
     VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
-    npass++; for (uint32_t t = 0; t < T; t++) { hpass[rows[3 * t + 2]] = npass; hrow[rows[3 * t + 2]] = t; }
+    npass++;
+    for (uint32_t t = 0; t < T; t++) { const uint32_t s = rows[3 * t + 2]; const bool first = !t || rows[3 * t - 1] != s; hpass[s] = npass; if (first) { hbase[s] = t; hrow[s] = t; } else hrow[s] = -1; }
     return vout;
   }
   // ---- MTP drafting (Gemma 4 assistant) ----
@@ -1433,30 +1500,51 @@ struct Sampler {
 // GPU access for generations. Direct (the tools): every call runs at once. Threaded (the server, up to NSLOT generations
 // at once): one worker thread owns the GPU. It runs exclusive jobs (prefill micro-batches, verify passes) one at a time,
 // and merges the plain decode steps of all generating slots into one multi-slot pass (each weight read once for all).
+// A sequence's cache parked in host RAM (server --cache-ram): its tokens and KV pages (+ Qwen3.5 recurrent state)
+struct Parked { std::vector<int32_t> h; uint32_t kvn = 0; std::vector<uint8_t> kv; uint64_t last = 0; size_t bytes() const { return kv.size(); } };
 struct Sched {
   Engine& e; bool threaded = false;
   std::mutex m; std::condition_variable cv;
   struct Job { uint32_t slot; const std::function<void()>* f; bool done = false; };
-  struct Row { uint32_t slot; int32_t tok; uint32_t pos; bool logits; int32_t out = -1; bool done = false; };
+  // A slot's rows of a pass: its token at pos, then its drafts (n - 1) at pos + 1 ..; outs (n > 1): each row's greedy pick
+  struct Row { uint32_t slot; const int32_t* toks; uint32_t n, pos; bool logits; uint32_t* outs = nullptr; int32_t out = -1; bool done = false; };
   std::deque<Job*> jobs; std::vector<Row*> rows;
   std::vector<char> busy, dec; std::vector<double> lastuse; uint32_t nbusy = 0, ndec = 0;  // dec: in its decode loop
   std::vector<uint64_t> ticket; uint64_t tickets = 0;  // arrival order of the slots' generations: their jobs run oldest first
   std::function<void(uint32_t)> drop;  // forget slot s's cached history (its pages are being taken)
   std::function<uint32_t(uint32_t, const std::vector<int32_t>&)> cached;  // tokens of a prompt that slot s has cached
+  // Host-RAM cache (llama-server --cache-ram): sequences whose pages are taken or whose slot is reused go to host memory
+  // (oldest dropped past park_cap bytes); a prompt that matches one better than any slot's cache gets it back.
+  size_t park_cap = 0, park_used = 0; uint64_t park_tick = 0; std::list<Parked> parked;
+  std::function<bool(uint32_t, Parked&)> park;  // GPU thread: slot s's cache -> p (false: nothing worth keeping)
+  void park_put_locked(Parked&& p) {
+    if (p.bytes() > park_cap) return;
+    p.last = ++park_tick; park_used += p.bytes(); parked.push_back(std::move(p));
+    while (park_used > park_cap) { auto it = std::min_element(parked.begin(), parked.end(), [](auto& a, auto& b) { return a.last < b.last; }); park_used -= it->bytes(); parked.erase(it); }
+  }
+  void park_put(Parked&& p) { std::lock_guard<std::mutex> lk(m); park_put_locked(std::move(p)); }
+  // The parked sequence with the longest usable prefix of a prompt, if longer than `than` (taken out of the cache).
+  bool park_take(const std::function<uint32_t(const Parked&)>& usable, uint32_t than, Parked& out) {
+    std::lock_guard<std::mutex> lk(m); auto best = parked.end(); uint32_t bl = than;
+    for (auto it = parked.begin(); it != parked.end(); ++it) { const uint32_t c = usable(*it); if (c > bl) { bl = c; best = it; } }
+    if (best == parked.end()) return false;
+    park_used -= best->bytes(); out = std::move(*best); parked.erase(best); return true;
+  }
   explicit Sched(Engine& en) : e(en), busy(en.NSLOT, 0), dec(en.NSLOT, 0), lastuse(en.NSLOT, 0), ticket(en.NSLOT, 0) {}
 
   void start() { threaded = true; std::thread([this] { worker(); }).detach(); }
   // Runs f with the GPU to itself, as slot s.
   // poll: called on the caller's thread about 10 times a second while the job waits or runs (live progress to a client;
   // the GPU thread never writes to a socket)
-  void excl(uint32_t s, const std::function<void()>& f, const std::function<void()>* poll = nullptr) {
+  // keep: a short job of a decoding slot before its next step (its drafts): the next batched pass waits for it
+  void excl(uint32_t s, const std::function<void()>& f, const std::function<void()>* poll = nullptr, bool keep = false) {
     if (!threaded) { e.cur_slot = s; f(); return; }
     Job j{s, &f}; std::unique_lock<std::mutex> lk(m);
-    if (dec[s]) ndec--;  // the batched steps don't wait for this slot meanwhile
+    if (dec[s] && !keep) ndec--;  // the batched steps don't wait for this slot meanwhile
     jobs.push_back(&j); cv.notify_all();
     if (poll) while (!cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return j.done; })) { lk.unlock(); (*poll)(); lk.lock(); }
     else cv.wait(lk, [&] { return j.done; });
-    if (dec[s]) ndec++;
+    if (dec[s] && !keep) ndec++;
   }
   // Pages for positions < npos of slot s; when the pool is short, those of idle slots (least recently used first) are
   // taken. GPU thread only. false: no room (past the context, or the pool is held by running generations).
@@ -1466,6 +1554,7 @@ struct Sched {
       std::lock_guard<std::mutex> lk(m); int v = -1;
       for (uint32_t i = 0; i < e.NSLOT; i++) if (i != s && !busy[i] && !e.spg[i].empty() && (v < 0 || lastuse[i] < lastuse[v])) v = i;
       if (v < 0) return false;
+      if (park_cap && park) { Parked p; if (park(v, p)) park_put_locked(std::move(p)); }
       if (drop) drop(v);
       e.release(v, 0);
     }
@@ -1473,12 +1562,29 @@ struct Sched {
   }
   // One decode step of slot s: token tok at position pos. Returns the greedy pick, or with logits 0 and the logits at
   // e.slot_logits(s); -1: no KV room left.
-  int32_t step(uint32_t s, int32_t tok, uint32_t pos, bool logits) {
-    if (!threaded) { Row r{s, tok, pos, logits}; std::vector<Row*> b{&r}; run(b); return r.out; }
-    Row r{s, tok, pos, logits}; std::unique_lock<std::mutex> lk(m);
+  int32_t step(uint32_t s, int32_t tok, uint32_t pos, bool logits) { return group(s, &tok, 1, pos, logits, nullptr); }
+  // n rows of slot s in the next shared pass (its token + drafts: a verify within the batch). Picks to outs, logits (if
+  // asked) at e.slot_logits(s) + r rows. 0 (n == 1: the pick), -1: no KV room.
+  int32_t group(uint32_t s, const int32_t* toks, uint32_t n, uint32_t pos, bool logits, uint32_t* outs) {
+    Row r{s, toks, n, pos, logits, outs};
+    if (!threaded) { std::vector<Row*> b{&r}; run(b); return r.out; }
+    std::unique_lock<std::mutex> lk(m);
     rows.push_back(&r); cv.notify_all();
     cv.wait(lk, [&] { return r.done; });
     return r.out;
+  }
+  // Time of a shared pass of T rows (measured as passes run; calibrate_multi() first), and the other decoding slots.
+  double mpc[Engine::VMAX + 1] = {0};
+  double pass_cost(uint32_t T) { std::lock_guard<std::mutex> lk(m); return mpc[std::min(T, Engine::VMAX)]; }
+  uint32_t others(uint32_t s) { std::lock_guard<std::mutex> lk(m); uint32_t o = 0; for (uint32_t i = 0; i < e.NSLOT; i++) o += i != s && dec[i]; return o; }
+  void calibrate_multi(uint32_t tmax) {  // before start(): one pass per row count (rows spread over the slots, positions 0..)
+    for (uint32_t s = 0; s < e.NSLOT; s++) if (!e.reserve(s, Engine::VMAX + 1)) die("KV pool too small");
+    e.cur_slot = 0; e.feed(0, 0); double t0 = now(); e.feed(0, 0); mpc[1] = now() - t0;
+    for (uint32_t T = 2; T <= tmax; T++) {
+      std::vector<uint32_t> rt; for (uint32_t t = 0; t < T; t++) rt.insert(rt.end(), {0u, t / e.NSLOT, t % e.NSLOT});
+      std::vector<bool> lg(T, false); for (int x = 1; x >= 0; x--) e.multi(rt, lg, x); t0 = now(); e.multi(rt, lg); mpc[T] = now() - t0;
+    }
+    for (uint32_t s = 0; s < e.NSLOT; s++) e.release(s, 0);
   }
   // A new generation: waits for an idle slot; takes the one with the longest cached prefix of the prompt, else the one
   // used longest ago.
@@ -1503,16 +1609,32 @@ struct Sched {
   bool others_decoding(uint32_t s) { std::lock_guard<std::mutex> lk(m); for (uint32_t i = 0; i < e.NSLOT; i++) if (i != s && dec[i]) return true; return false; }
   // From inside a job (GPU thread): decode steps of the generating slots for about `share` seconds (at least one), so a
   // long job does not stall them. The caller's slot must be set again after (e.cur_slot).
+  // Also runs queued jobs of decoding slots (their short draft / commit passes).
   void yield(double share) {
     if (!threaded) return;
     std::unique_lock<std::mutex> lk(m);
     auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(std::max(share, 0.02));
-    while (ndec && cv.wait_until(lk, end, [&] { return !rows.empty() || !ndec; }) && ndec) steps_now(lk);  // (waiting frees m)
+    for (;;) {
+      run_dec_jobs(lk);
+      if (!ndec) break;
+      if (!cv.wait_until(lk, end, [&] { return !rows.empty() || !ndec || dec_job(); })) break;  // (waiting frees m)
+      if (!rows.empty()) steps_now(lk);
+    }
   }
   // Waits until some generation ends (its pages may be free then).
   void wait_release() { std::unique_lock<std::mutex> lk(m); uint32_t n0 = nbusy; cv.wait_for(lk, std::chrono::milliseconds(200), [&] { return nbusy < n0; }); }
 
  private:
+  bool dec_job() { for (Job* j : jobs) if (dec[j->slot]) return true; return false; }
+  void run_dec_jobs(std::unique_lock<std::mutex>& lk) {  // GPU thread, m held
+    for (;;) {
+      auto it = std::find_if(jobs.begin(), jobs.end(), [&](Job* j) { return dec[j->slot]; });
+      if (it == jobs.end()) return;
+      Job* j = *it; jobs.erase(it);
+      lk.unlock(); e.cur_slot = j->slot; (*j->f)(); lk.lock();
+      j->done = true; cv.notify_all();
+    }
+  }
   void worker() {
     std::unique_lock<std::mutex> lk(m);
     for (;;) {
@@ -1528,26 +1650,47 @@ struct Sched {
     }
   }
   void steps_now(std::unique_lock<std::mutex>& lk) {  // GPU thread, m held: the pending decode steps as one pass
-    // the other generating slots' next steps are usually a moment away: wait (briefly) so they share the pass
-    if (!rows.empty() && rows.size() < ndec) cv.wait_for(lk, std::chrono::milliseconds(3), [&] { return rows.size() >= ndec; });
+    // the other generating slots' next steps are usually a moment away: wait (briefly) so they share the pass; their short
+    // jobs (MTP drafts) run meanwhile
+    auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
+    while (!rows.empty() && rows.size() < ndec) {
+      if (dec_job()) { run_dec_jobs(lk); until = std::chrono::steady_clock::now() + std::chrono::milliseconds(3); }  // (their rows follow)
+      if (rows.size() >= ndec || !cv.wait_until(lk, until, [&] { return rows.size() >= ndec || dec_job(); })) break;
+    }
     if (rows.empty()) return;
     std::vector<Row*> b; b.swap(rows);
     lk.unlock(); run(b); lk.lock();
     for (Row* r : b) r->done = true;
     cv.notify_all();
   }
-  void run(std::vector<Row*>& b) {  // GPU thread: one row alone takes the decode path (its own tuned kernels)
+  // GPU thread: one row alone takes the decode path, one slot's rows a verify pass, several slots' rows multi passes (each at
+  // most VMAX rows; with a greedy generation in it, exact: Gemma rows round as their decode steps)
+  void run(std::vector<Row*>& b) {
     std::vector<Row*> ok;
-    for (Row* r : b) { if (reserve(r->slot, r->pos + 1)) ok.push_back(r); else r->out = -1; }
-    if (ok.size() == 1) {
-      Row* r = ok[0]; e.cur_slot = r->slot; e.feed(r->tok, r->pos);
-      if (r->logits) { e.logits_now(); r->out = 0; } else r->out = e.state[0];
-    } else if (ok.size() > 1) {
-      std::vector<uint32_t> t; std::vector<bool> lg;
-      for (Row* r : ok) { t.insert(t.end(), {(uint32_t)r->tok, r->pos, r->slot}); lg.push_back(r->logits); }
-      const uint32_t* o = e.multi(t, lg);
-      for (size_t i = 0; i < ok.size(); i++) ok[i]->out = ok[i]->logits ? 0 : (int32_t)o[i];
+    for (Row* r : b) { if (reserve(r->slot, r->pos + r->n)) ok.push_back(r); else r->out = -1; }
+    for (size_t i = 0; i < ok.size();) {
+      size_t j = i; uint32_t T = 0; while (j < ok.size() && T + ok[j]->n <= Engine::VMAX) T += ok[j++]->n;
+      if (j == i) j = i + 1;
+      if (j == i + 1) one(ok[i]);
+      else {
+        std::vector<uint32_t> t; std::vector<bool> lg; bool ex = false;
+        for (size_t k = i; k < j; k++) { ex |= !ok[k]->logits; for (uint32_t r = 0; r < ok[k]->n; r++) { t.insert(t.end(), {(uint32_t)ok[k]->toks[r], ok[k]->pos + r, ok[k]->slot}); lg.push_back(ok[k]->logits); } }
+        const double t0 = now(); const uint32_t* o = e.multi(t, lg, ex); const double dt = now() - t0;
+        { std::lock_guard<std::mutex> lk(m); mpc[T] = mpc[T] ? mpc[T] + 0.1 * (dt - mpc[T]) : dt; }
+        for (size_t k = i, q = 0; k < j; q += ok[k]->n, k++) {
+          Row* r = ok[k]; if (r->outs) std::copy(o + q, o + q + r->n, r->outs);
+          r->out = r->n > 1 || r->logits ? 0 : (int32_t)o[q];
+        }
+      }
+      i = j;
     }
+  }
+  void one(Row* r) {  // GPU thread: one slot's rows alone
+    e.cur_slot = r->slot;
+    if (r->n == 1) { e.feed(r->toks[0], r->pos); if (r->logits) { e.logits_now(); r->out = 0; } else r->out = e.state[0]; if (r->outs) r->outs[0] = e.state[0]; return; }
+    e.exact = !r->logits; const uint32_t* o = e.verify(r->toks, r->n, r->pos); e.exact = false;
+    std::copy(o, o + r->n, r->outs); r->out = 0;
+    if (r->logits) e.verify_logits(r->n);  // (into the slot's rows: e.slot_logits)
   }
 };
 
@@ -1563,6 +1706,7 @@ struct Generator {
   uint32_t kvn = 0, dpos = 0;  // dpos: draft model's valid KV positions
   bool lazy_draft = false;
   double alpha[8] = {0, 0.6, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6}, cost[Engine::VMAX + 1] = {0}, dcost = 0, mcost = 0;  // src 5: MTP drafter
+  double xcost[Engine::VMAX + 1] = {0};  // greedy (Gemma): verify passes in the engine's exact mode (they round as decode steps)
   uint32_t mmax = getenv("OURS_MTP_N") ? atoi(getenv("OURS_MTP_N")) : 4;  // MTP draft tokens at most (all drafted at one position)
   struct Stats { uint32_t made = 0, steps = 0, vsteps = 0, drafted = 0, accepted = 0, cached = 0; double prefill_s = 0, decode_s = 0; bool oom = false; };
   Sched* S; std::unique_ptr<Sched> own; uint32_t slot = 0;
@@ -1600,13 +1744,16 @@ struct Generator {
   // Adaptive draft length: alpha[src] = running chance that a draft token is accepted given the ones before it were
   // (src 2..4: n-gram match length, 1: draft model); cost[T] = running wall time of a verify pass over T tokens,
   // dcost = per draft-model token. Pick the length with the best expected tokens per second (0 = plain decode step).
-  uint32_t pick(int src, uint32_t avail, double per, double* rate = nullptr) {
-    if (rate) *rate = cost[1] ? 1.0 / cost[1] : 0;
-    if (!cost[1]) return std::min(avail, 1u);
-    uint32_t best = 0; double bestr = 1.0 / cost[1], ex = 0, a = 1;
+  // vc: the verify pass costs (cost, xcost for greedy, or a shared pass's); vc[1] (if set): the plain step's cost there
+  uint32_t pick(int src, uint32_t avail, double per, double* rate = nullptr, const double* vc = nullptr) {
+    if (!vc) vc = cost;
+    const double c1 = vc[1] ? vc[1] : cost[1];
+    if (rate) *rate = c1 ? 1.0 / c1 : 0;
+    if (!c1) return std::min(avail, 1u);
+    uint32_t best = 0; double bestr = 1.0 / c1, ex = 0, a = 1;
     for (uint32_t k = 1; k <= avail; k++) {
       a *= alpha[src]; ex += a;
-      double c = (cost[k + 1] ? cost[k + 1] : cost[1] * (1 + 0.15 * k)) + per * k;
+      double c = (vc[k + 1] ? vc[k + 1] : c1 * (1 + 0.15 * k)) + per * k;
       if ((1 + ex) / c > bestr) { bestr = (1 + ex) / c; best = k; }
     }
     if (rate) *rate = bestr;
@@ -1630,6 +1777,7 @@ struct Generator {
     for (int r = 0; r < reps; r++) {
       double t1 = now(); e.feed(tok, pos); cost[1] = now() - t1;
       for (uint32_t T = 2; T <= kmax + 1; T++) { t1 = now(); e.verify(cal.data(), T, pos); cost[T] = now() - t1; }
+      if (e.gemma) { e.exact = true; for (uint32_t T = 2; T <= kmax + 1; T++) { t1 = now(); e.verify(cal.data(), T, pos); xcost[T] = now() - t1; } e.exact = false; }
       if (dm) { t1 = now(); dm->feed(tok, pos); dm->steps(3); dcost = (now() - t1) / 4; }
       if (e.mt.on) { std::vector<int32_t> dd; e.feed(tok, pos); t1 = now(); e.draft_mtp(tok, pos + 1, 0, 2, dd); mcost = (now() - t1) / 2; }
     }
@@ -1644,6 +1792,24 @@ struct Generator {
     return e.hybrid && c < kvn ? 0 : c;  // the recurrent state only exists for the whole history: reuse it only if all of it matches
   }
   void forget() { h.clear(); kvn = 0; dpos = 0; }  // its pages were taken (server)
+  // Host-RAM cache. GPU thread, this slot idle or inside its own job. Worth keeping: at least a page of positions.
+  bool park_save(Parked& p) {
+    if (kvn < Engine::PAGE || e.spg[slot].size() * Engine::PAGE < kvn) return false;
+    p.h.assign(h.begin(), h.begin() + kvn); p.kvn = kvn;
+    p.kv.resize(e.park_bytes(kvn)); e.park_copy(slot, kvn, p.kv.data(), true);
+    return true;
+  }
+  bool park_load(Parked& p) {  // into this slot (its own cache is given up); false: no pages for it
+    e.release(slot, 0); forget();
+    if (!S->reserve(slot, p.kvn)) return false;
+    e.park_copy(slot, p.kvn, p.kv.data(), false);
+    h = std::move(p.h); kvn = p.kvn;
+    return true;
+  }
+  uint32_t usable(const Parked& p, const std::vector<int32_t>& prompt) const {  // tokens of prompt it can serve (as cached())
+    uint32_t np = prompt.size(), c = 0; while (c < p.kvn && c + 1 < np && c < p.h.size() && p.h[c] == prompt[c]) c++;
+    return e.hybrid && c < p.kvn ? 0 : c;
+  }
   // reuse false: the whole prompt is processed again (llama-server's cache_prompt false).
   // media: the prompt's images (their positions hold negative ids).
   template <class Emit> Stats generate(const std::vector<int32_t>& prompt, uint32_t n, Emit emit, Sampler* sp = nullptr, bool reuse = true,
@@ -1651,6 +1817,19 @@ struct Generator {
     live = Stats(); Stats& st = live; uint32_t np = prompt.size();
     if (!np || np + n + Engine::VMAX > e.maxctx) die("prompt empty or longer than the context");
     uint32_t c = reuse ? cached(prompt) : 0;  // reuse the KV cache for the common prefix
+    if (S->park_cap) {  // host-RAM cache: this slot's sequence goes there if this prompt drops a page or more of it; a parked
+                        // sequence that serves more of the prompt comes back
+      Parked pk; const bool take = reuse && S->park_take([&](const Parked& p) { return usable(p, prompt); }, c + Engine::PAGE / 2, pk);
+      const bool save = kvn >= c + Engine::PAGE;
+      if (take || save) {
+        S->excl(slot, [&] {
+          e.cur_slot = slot;
+          if (save) { Parked p; if (park_save(p)) S->park_put(std::move(p)); }
+          if (take && !park_load(pk)) forget();
+        });
+        c = reuse ? cached(prompt) : 0;
+      }
+    }
     st.cached = c; h.assign(prompt.begin(), prompt.end()); kvn = c; pdone = c; pt0 = now(); dt0 = 0;
     // Qwen3.5: calibration's decode step would write the recurrent state, so it runs first, at position 0 (the prefill then starts over)
     if (spec && !cost[1] && e.hybrid) { S->excl(slot, [&] { calibrate(prompt[0], 0); }); c = 0; st.cached = 0; kvn = 0; }
@@ -1697,29 +1876,45 @@ struct Generator {
       h.push_back(tok); st.made++; kvn = pos;  // h[pos] = tok
       if (!emit(tok) || st.made >= n) break;
       uint32_t avail = std::min(kmax, n - st.made); int src = 0;
-      // drafts only while this is the only generation: with others, plain steps share one batched pass
-      const bool alone = S->solo();
+      // alone: drafts in verify passes of their own. With others (shared): plain steps share one batched pass, and n-gram /
+      // MTP drafts (a few) ride along in it (not Qwen3.5: one sequence at a time there)
+      static const bool noshare = getenv("OURS_NOSHARED");  // (testing) no drafts in shared passes
+      const bool alone = S->solo(); bool shared = !alone && S->threaded && spec && !e.hybrid && !noshare;
+      double* vc = sp || !e.gemma ? cost : xcost; double shc[Engine::VMAX + 1] = {0};
+      // shared: up to 8 rows per pass share each weight read: the slots' drafts fill that (an even share each). Costs as if every
+      // slot drafted alike (a slot's drafts and their logits copies delay every slot's pass): per slot, the pass time over the slots
+      if (shared) {
+        const uint32_t o = S->others(slot), nsl = o + 1, cap = 8 > nsl ? (8 - nsl) / nsl : 0;
+        for (uint32_t j = 1; j <= cap + 1; j++) shc[j] = S->pass_cost(nsl * j) / nsl;
+        vc = shc; avail = std::min(avail, cap); shared = avail > 0;
+      }
+      const double lcopy = shared && sp ? e.NV * 4.0 / 12e9 : 0;  // sampled rows of a shared pass: each draft row's logits come back
       // each source's best draft length and expected tokens/s; the better one runs (or a plain step if neither pays)
       double rn = 0, rd = 0; uint32_t kn = 0, kd = 0;
-      if (alone && (spec == 1 || spec == 3)) { src = lookup(d, avail); if (src) { kn = pick(src, d.size(), 0, &rn); if (!kn) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } } }
-      if (alone && dm) { kd = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02), &rd); if (!kd) alpha[1] += (0.7 - alpha[1]) * 0.03; }
+      if ((alone || shared) && (spec == 1 || spec == 3)) { src = lookup(d, avail); if (src) { kn = pick(src, std::min<uint32_t>(d.size(), avail), lcopy, &rn, vc); if (!kn) { alpha[src] += (0.5 - alpha[src]) * 0.03; src = 0; } } }
+      if (alone && dm) { kd = pick(1, avail, dcost ? dcost : 0.2 * (cost[1] ? cost[1] : 0.02), &rd, vc); if (!kd) alpha[1] += (0.7 - alpha[1]) * 0.03; }
       // MTP: needs the target's hidden row of this token (its last pass ran this slot)
       double rm = 0; uint32_t km = 0;
-      if (alone && spec && e.mt.on && e.hpass[slot] == e.npass && e.hrow[slot] >= 0) {
-        km = pick(5, std::min(avail, mmax), mcost ? mcost : 0.08 * (cost[1] ? cost[1] : 0.02), &rm); if (!km) alpha[5] += (0.6 - alpha[5]) * 0.03;
+      if ((alone || shared) && spec && e.mt.on && e.hpass[slot] == e.npass && e.hrow[slot] >= 0) {
+        km = pick(5, std::min(avail, mmax), (mcost ? mcost : 0.08 * (cost[1] ? cost[1] : 0.02)) + lcopy, &rm, vc); if (!km) alpha[5] += (0.6 - alpha[5]) * 0.03;
       }
       if (src && (!kd || rn >= rd) && (!km || rn >= rm)) d.resize(kn);
-      else if (km && (!kd || rm >= rd)) { S->excl(slot, [&] { double t0 = now(); e.draft_mtp(tok, pos, e.hrow[slot], km, d); ema(mcost, (now() - t0) / km, 0.2); }); src = 5; }
+      else if (km && (!kd || rm >= rd)) { S->excl(slot, [&] { double t0 = now(); e.draft_mtp(tok, pos, e.hrow[slot], km, d); ema(mcost, (now() - t0) / km, 0.2); }, nullptr, shared); src = 5; }
       else if (kd) { S->excl(slot, [&] { draft(d, pos, kd); }); src = 1; }
       else src = 0;
       if (!src) d.clear();
       st.steps++;
       double ts = now(); const float* L = nullptr;
-      if (!d.empty()) {
+      uint32_t hb = 0;  // the row of this slot's token in the pass that checks its drafts
+      if (!d.empty() && shared) {
+        in.assign(1, tok); in.insert(in.end(), d.begin(), d.end()); vo.resize(in.size());
+        if (S->group(slot, in.data(), in.size(), pos, sp != nullptr, vo.data()) < 0) d.clear();  // near the end of the room
+        else { hb = e.hbase[slot]; if (sp) L = e.slot_logits(slot); }
+      } else if (!d.empty()) {
         in.assign(1, tok); in.insert(in.end(), d.begin(), d.end()); bool room = true;
         S->excl(slot, [&] {
           if (!(room = S->reserve(slot, pos + in.size()))) return;
-          const uint32_t* o = e.verify(in.data(), in.size(), pos); vo.assign(o, o + in.size());
+          e.exact = !sp; const uint32_t* o = e.verify(in.data(), in.size(), pos); e.exact = false; vo.assign(o, o + in.size());
           if (sp) L = e.verify_logits(in.size());
         });
         if (!room) d.clear();  // near the end of the room: a plain step instead
@@ -1745,13 +1940,13 @@ struct Generator {
       // each draft token tried is one Bernoulli trial: accepted ones succeed, the first rejected one fails
       for (uint32_t i = 0; i < std::min<uint32_t>(a + 1, d.size()); i++) alpha[src] += ((i < a ? 1.0 : 0.0) - alpha[src]) * 0.1;
       st.vsteps++; st.drafted += d.size(); st.accepted += a;
-      e.hrow[slot] = a;  // the verify pass's row that gave `next` (MTP's hidden input)
+      e.hrow[slot] = hb + a;  // the pass's row that gave `next` (MTP's hidden input)
       uint32_t base = pos;
       for (uint32_t i = 0; i < a && go && st.made < n; i++) { h.push_back(d[i]); st.made++; kvn = base + 1 + i; go = emit(d[i]); }
       bool stop = !go || st.made >= n;
       uint32_t keep = stop ? std::min<uint32_t>(kvn + 1, base + a + 1) : base + a + 1;  // KV holds the accepted drafts too
       if (e.hybrid) S->excl(slot, [&] { e.commit(keep - base); });  // Qwen3.5: the recurrent state takes exactly the kept tokens
-      ema(cost[in.size()], now() - ts, 0.2);
+      ema(vc[in.size()], now() - ts, 0.2);
       if (stop) { kvn = keep; break; }
       pos += a + 1; tok = next;
       if (dm) dpos = std::min(dpos, pos);  // draft KV past the accepted tokens holds rejected ones
@@ -1852,7 +2047,7 @@ int main(int argc, char** argv) {
       std::vector<uint32_t> rows; std::vector<bool> lg(3, true);
       for (uint32_t j = 0; j < 3; j++) { uint32_t s = (j + k) % 3; rows.insert(rows.end(), {(uint32_t)seq(s, L[s] + k), L[s] + k, s}); }
       if (getenv("OURS_MT_BAD")) std::swap(rows[2], rows[5]);  // negative control: two rows read each other's KV pages
-      const uint32_t* o = e.multi(rows, lg);
+      const uint32_t* o = e.multi(rows, lg, !getenv("OURS_MT_FAST"));  // exact unless OURS_MT_FAST (Gemma: bit-identical rows)
       for (uint32_t j = 0; j < 3; j++) {
         uint32_t s = rows[3 * j + 2]; const float* lo = e.slot_logits(s), *r = &ref[s][(size_t)k * e.NV];
         uint32_t a = 0, b = 0; for (uint32_t v = 0; v < e.NV; v++) { maxd = std::max(maxd, (double)fabs(lo[v] - r[v])); if (lo[v] > lo[a]) a = v; if (r[v] > r[b]) b = v; }
@@ -1864,7 +2059,8 @@ int main(int argc, char** argv) {
     }
     // the batched matvec rounds differently from the decode one (as in verify passes): near-ties may flip, logits stay close
     printf("{\"rows\": %u, \"top1_agree\": %u, \"gpu_argmax_ok\": %u, \"mean_kl\": %.6f, \"max_abs_logit_diff\": %.4f}\n", 3 * K, agree, gpu_ok, kls / (3 * K), maxd);
-    bool ok = gpu_ok == 3 * K && kls / (3 * K) < 0.005;  // logit scales differ by model: KL decides
+    // Gemma's exact passes: bit-identical to the slots' own decode steps
+    bool ok = gpu_ok == 3 * K && kls / (3 * K) < 0.005 && (!e.gemma || getenv("OURS_MT_FAST") || maxd == 0);  // logit scales differ by model: KL decides
     printf("multitest: %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
   }
@@ -1881,11 +2077,12 @@ int main(int argc, char** argv) {
     const float* slice = nullptr;
     int vt = getenv("OURS_VERIFY") ? atoi(getenv("OURS_VERIFY")) : 0;  // positions npf.. in verify passes of vt tokens
     const uint32_t* vo = nullptr; int v0 = 0;
+    FILE* dump = getenv("OURS_LDUMP") ? fopen(getenv("OURS_LDUMP"), "wb") : nullptr;  // our logits rows, for exact before / after comparisons
     for (int i = 0; i < n; i++) {
       const float* o;
       if (i < lb) { skipped++; continue; }
       if (vt && i >= npf) {
-        if ((i - npf) % vt == 0) { int T = std::min(vt, n - i); vo = e.verify(&toks[i], T, i); slice = e.verify_logits(T); e.commit(T); v0 = i; }
+        if ((i - npf) % vt == 0) { int T = std::min(vt, n - i); e.exact = getenv("OURS_EXACT"); vo = e.verify(&toks[i], T, i); slice = e.verify_logits(T); e.commit(T); e.exact = false; v0 = i; }
         o = slice + (size_t)(i - v0) * e.NV;
         int ao = 0; for (uint32_t v = 0; v < e.NV; v++) if (o[v] > o[ao]) ao = v;
         if ((int)vo[i - v0] != ao) fprintf(stderr, "pos %d: GPU verify argmax %u != CPU argmax %d\n", i, vo[i - v0], ao);
@@ -1893,6 +2090,7 @@ int main(int argc, char** argv) {
       if (i < npf) { int r = i - lb; if (r % Engine::LOGROWS == 0) slice = e.pf_logits(r, std::min((int)Engine::LOGROWS, npf - i)); o = slice + (size_t)(r % Engine::LOGROWS) * e.NV; }
       else { e.feed(toks[i], i); o = e.rb_logits; }
       const float* r = &ref[(size_t)i * nv];
+      if (dump) fwrite(o, 4, nv, dump);
       int ar = 0, ao = 0; double mr = -1e30, mo = -1e30;
       for (int v = 0; v < nv; v++) { if (r[v] > r[ar]) ar = v; if (o[v] > o[ao]) ao = v; mr = std::max(mr, (double)r[v]); mo = std::max(mo, (double)o[v]); maxdiff = std::max(maxdiff, (double)fabs(r[v] - o[v])); }
       double zr = 0, zo = 0; for (int v = 0; v < nv; v++) { zr += exp(r[v] - mr); zo += exp(o[v] - mo); }
@@ -1901,6 +2099,7 @@ int main(int argc, char** argv) {
       if (i >= npf && !vt && (int)e.state[0] != ao) fprintf(stderr, "pos %d: GPU argmax %u != CPU argmax %d\n", i, e.state[0], ao);
       if (i < 3 || ar != ao || kl > 0.05) fprintf(stderr, "pos %d: ref top %d (%.3f) ours %d (%.3f) KL %.5f\n", i, ar, r[ar], ao, o[ao], kl);
     }
+    if (dump) fclose(dump);
     n -= skipped;
     printf("{\"positions\": %d, \"top1_agree\": %.4f, \"mean_kl\": %.6f, \"max_kl\": %.6f, \"max_abs_logit_diff\": %.4f}\n", n, (double)top1 / n, kl_sum / n, kl_max, maxdiff);
   } else if (cmd == "kld") {  // ours kld <model> <base.kld> [n_chunks] [bos_id]: llama.cpp --kl-divergence statistics, same positions
@@ -2058,6 +2257,14 @@ int main(int argc, char** argv) {
     // tok_s: tokens made after the prefill's own first token, over the decode time
     printf("{\"n_prompt\": %zu, \"n_gen\": %u, \"prefill_s\": %.4f, \"seconds\": %.4f, \"tok_s\": %.2f, \"steps\": %u, \"verify_steps\": %u, \"drafted\": %u, \"accepted\": %u}\n",
            prompt.size(), st.made, st.prefill_s, st.decode_s, (st.made - 1) / st.decode_s, st.steps, st.vsteps, st.drafted, st.accepted);
+  } else if (cmd == "pfsplit") {  // ours pfsplit <model> <n> <piece>: the prompt's last logits row, one prefill vs pieces of <piece>
+    // tokens (piece > n: the prompt minus its last piece - n tokens, then those: a cached prefix + a short new part)
+    const uint32_t n = atoi(argv[3]), pc = atoi(argv[4]); std::vector<int32_t> toks(n); for (uint32_t i = 0; i < n; i++) toks[i] = (i * 7919u + 13u) % (e.NV - 1000);
+    e.prefill(toks.data(), n, 0); std::vector<float> a(e.logits_now(), e.logits_now() + e.NV); const uint32_t ta = e.state[0];
+    if (pc > n) { const uint32_t t = pc - n; e.prefill(toks.data(), n - t, 0, false); e.prefill(toks.data() + n - t, t, n - t, true); }
+    else for (uint32_t c = 0; c < n; c += pc) e.prefill(toks.data() + c, std::min(pc, n - c), c, c + pc >= n);
+    const float* b = e.logits_now(); double md = 0; for (uint32_t v = 0; v < e.NV; v++) md = std::max(md, (double)fabs(a[v] - b[v]));
+    printf("{\"n\": %u, \"piece\": %u, \"identical\": %s, \"max_abs_diff\": %.6g, \"pick\": [%u, %u]}\n", n, pc, md == 0 ? "true" : "false", md, ta, e.state[0]);
   } else if (cmd == "tfcheck") {  // ours tfcheck <model> <prompt.tok> <gen.tok>: is every generated token the plain decode step's
     // pick? (speculative output differs only where the batched verify numerics break a near-tie: small margins)
     auto rd = [&](const char* fn) { std::vector<int32_t> v; FILE* f = fopen(fn, "r"); if (!f) die("no token file"); int t; while (fscanf(f, "%d", &t) == 1) v.push_back(t); fclose(f); return v; };
@@ -2077,6 +2284,7 @@ int main(int argc, char** argv) {
     uint32_t np = atoi(argv[3]); std::vector<int32_t> toks(np + Engine::VMAX); for (uint32_t i = 0; i < toks.size(); i++) toks[i] = (i * 7919u + 13u) % (e.NV - 1000);
     e.prefill(toks.data(), np, 0);
     uint32_t only = argc > 4 ? atoi(argv[4]) : 0;  // ours vbench <model> <ctx> [T]: just this token count
+    e.exact = getenv("OURS_EXACT");  // the exact form (greedy verify passes)
     for (uint32_t T = only ? only : 1; T <= (only ? only : Engine::VMAX); T++) {
       std::vector<double> ts;
       for (int r = 0; r < 12; r++) { double t = now(); if (T == 1) e.feed(toks[np], np); else e.verify(&toks[np], T, np); ts.push_back(now() - t); }

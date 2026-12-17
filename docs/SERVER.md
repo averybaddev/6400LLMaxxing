@@ -10,11 +10,13 @@ OURS_CTX=4096 build/native/engines/ours/ours-server serve <model.gguf> [--port 8
   running acceptance rates say pays more). Default: 1, or 3 when `--draft` (a model with the same tokenizer) is given.
   In chat (short turns after a long first prompt) mode 1 measured best (`results/raw/step5-server3`): the draft model
   first has to catch up on the prompt; mode 3 pays off on long free-form answers. Speculation is exact: greedy output is what plain greedy
-  decoding gives (up to float rounding near ties).
+  decoding gives. Gemma 4: bit for bit (temperature 0: draft checks and shared passes run every row on the decode step's
+  matvec settings, without FMA contraction), so the same request gives the same answer whatever the drafting, other users
+  or prompt cache; costs ~15% of the one-user MTP speed at temperature 0 only. Other models: up to float rounding near ties.
 - `--mtp drafter.gguf` (Gemma 4 E2B / E4B): the model's MTP drafter (`gemma4-assistant` GGUF, e.g.
   `gemma-4-E2B-it-qat-MTP-Q4_0.gguf`) as one more draft source next to the n-gram drafts (with `--spec 1` or `3`). It
   attends the target's own KV cache, so it needs no prompt of its own: up to 4 tokens per step (`OURS_MTP_N`), all at
-  one position, as llama.cpp's `draft-mtp`. Like every draft, only while one generation runs. Gemma 4 E2B, one user, 400
+  one position, as llama.cpp's `draft-mtp`. Gemma 4 E2B, one user, 400
   tokens: 68 -> 129 / 200 / 127 tok/s (code edit / summarize / story), llama.cpp Vulkan with its MTP: 89 / 107 / 81.
 - Context: `OURS_CTX` (default 4096). `OURS_KV8=1`: int8 KV cache (half the memory; needed for Qwen3-8B at 4096).
 - Binds 127.0.0.1 by default.
@@ -23,11 +25,16 @@ OURS_CTX=4096 build/native/engines/ours/ours-server serve <model.gguf> [--port 8
   at least one full context). Their decode steps run as one batched pass (each weight read once for all of them):
   Bonsai-8B 86 tok/s alone, 141 tok/s in total for 4 users, 152 for 5 (llama-server Vulkan: 31 / 51). Prompts are
   processed in arrival order; while one is, the generating users keep about a third of the GPU (prompt pieces of 128
-  tokens). Speculative decoding runs only while a single generation is active. `--draft` needs `--parallel 1`;
+  tokens). While one generation runs, its drafts get verify passes of their own; while several run, a few n-gram / MTP
+  draft tokens per slot ride along in the shared pass (up to 8 rows), when the cost model says they pay. `--draft` needs `--parallel 1`;
   Qwen3.5 always runs one at a time.
 - Prompt cache: a request goes to the idle slot holding the longest prefix of its prompt (multi-turn chats only prefill
   the new turn), reported as `usage.prompt_tokens_details.cached_tokens`. Idle slots' caches give way (least recently
   used first) when the pool runs short; a request that finds no room waits for a running one to end.
+- `--cache-ram MiB` (default 8192, `-1` no limit, `0` off; llama-server's `-cram`): a sequence whose slot goes to another
+  prompt, or whose pages are taken, is kept in host RAM (KV pages; Qwen3.5 its recurrent state); a later prompt that
+  continues it more than its slot's cache does gets it back instead of a prefill (Qwen3-4B: a chat's next turn after 3
+  other chats in 2 slots, 0.83 s instead of 2.84 s).
 
 Images (Gemma 4 only): `--mmproj <file.gguf>` (the model's vision file), `--mmproj-threads 6`, `--image-min-tokens N`,
 `--image-max-tokens N` (as llama-server; default llama.cpp's per-model budget, Gemma 4: 280 tokens per image of up to 1120).

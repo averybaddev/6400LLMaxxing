@@ -33,7 +33,7 @@ W6 dec6(uvec4 A, uvec4 B, uvec4 C, uvec4 sc, float d, uint n, uint lh) {
   return w;
 }
 float apply6(W6 w, uint x4, uint col) {  // group g covers words x4 + 8g .. +3 of the slice
-  float tot = 0.0;
+  precise float tot = 0.0;
   for (uint g = 0; g < 4; g++) {
     uint xw = x4 + 8 * g; uvec4 xv = xq4[(col * XW + xw) / 4];
     int iq = 0;
@@ -44,11 +44,11 @@ float apply6(W6 w, uint x4, uint col) {  // group g covers words x4 + 8g .. +3 o
 }
 #else
 float unit(uvec4 A, uvec4 B, uvec4 C, uvec4 sc, float d, uint n, uint lh, uint x4) {
-  float tot = 0.0;
+  precise float tot = 0.0;
   for (uint g = 0; g < 4; g++) {
     uint k = 8 * n + lh + 2 * g;
     float s = float(bitfieldExtract(int(sc[k >> 2]), int(8 * (k & 3)), 8));
-    float dq = 0.0, sx = 0.0;
+    precise float dq = 0.0, sx = 0.0;
     for (uint c = 0; c < 4; c++) {
       uint src = (g & 1) == 0 ? A[c] : B[c];
       uint lo = (g < 2 ? src : src >> 4) & 0x0F0F0F0Fu;
@@ -73,7 +73,7 @@ void main() {
     uint row0 = ((rb * RB + rbi) * (WG / TPR) + tid / TPR) * NR;
     U4 Q = U4(pc.a0), S = U4(pc.a1); F16 D = F16(pc.a2);
     U4 Q2 = U4(pc.a0 + pc.u1), S2 = U4(pc.a1 + pc.u1); F16 D2 = F16(pc.a2 + pc.u1);
-    float acc[NR * CPG], acc2[NR * CPG];
+    precise float acc[NR * CPG], acc2[NR * CPG];  // precise: decode and batched passes round alike
     for (uint r = 0; r < NR * CPG; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
     for (uint c = lane; c < CH; c += TPR) {
       uint lb = c >> 2, b = B0 + lb, uu = c & 3, n = uu >> 1, lh = uu & 1, x4 = (lb * 256 + 128 * n + 16 * lh) / 4;

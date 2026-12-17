@@ -29,7 +29,7 @@ const uint BS = 128;
 struct WB { uint w[32]; };  // w[8c + n]: bits as 0/1 bytes, positions 32c + 4n .. +3
 WB decb(uvec4 q) { WB b; for (uint c = 0; c < 4; c++) for (uint n = 0; n < 8; n++) b.w[8 * c + n] = ((q[c] >> (4 * n)) & 0xFu) * 0x00204081u & 0x01010101u; return b; }
 float blk(WB b, uint p, uint col) {  // p = first position of this block in the LDS slice; sum (2 bit - 1) x
-  float t = 0.0;
+  precise float t = 0.0;
   for (uint c = 0; c < 4; c++) {
     uint v = (col * XW + (p + 32 * c) / 4) / 4; uvec4 x0 = xq4[v], x1 = xq4[v + 1];
     int s1 = 0;
@@ -56,14 +56,15 @@ float blk(WB b, uint p, uint col) {  // sum (q - 8) x (Q4_0), sum q x (Q8_0)
   int s = 0;
   for (uint n = 0; n < 4; n++) { s = dotPacked4x8AccSatEXT(int(b.w[n]), int(x0[n]), s); s = dotPacked4x8AccSatEXT(int(b.w[4 + n]), int(x1[n]), s); }
   uint xb = col * XD + p / 32;
-  return xd[xb] * float(s) - (QT == 4 ? 8.0 * (xs16[2 * xb] + xs16[2 * xb + 1]) : 0.0);
+  precise float r = xd[xb] * float(s) - (QT == 4 ? 8.0 * (xs16[2 * xb] + xs16[2 * xb + 1]) : 0.0);
+  return r;
 }
 #else
 const uint BS = 64;
 struct WB { uvec4 w[4]; };  // w[k][c]: positions 16c + 4k .. +3, values q in 0..3
 WB decb(uvec4 q) { WB b; for (uint k = 0; k < 4; k++) b.w[k] = (q >> (2 * k)) & 0x03030303u; return b; }
 float blk(WB b, uint p, uint col) {  // sum (q - 1) x
-  float t = 0.0;
+  precise float t = 0.0;
   for (uint c = 0; c < 4; c++) {
     uint pp = p + 16 * c; uvec4 xv = xq4[(col * XW + pp / 4) / 4];
     int s = 0;
@@ -89,7 +90,7 @@ void main() {
   for (uint rbi = 0; rbi < RB; rbi++) {
     uint row0 = ((rb * RB + rbi) * (WG / TPR) + tid / TPR) * NR;
     U4 Q = U4(pc.a0), Q2 = U4(pc.a2); F16 Dd = F16(pc.a1), D2 = F16(pc.a3);
-    float acc[NR * CPG], acc2[NR * CPG];
+    precise float acc[NR * CPG], acc2[NR * CPG];  // precise (no contraction): decode and batched passes round alike
     for (uint r = 0; r < NR * CPG; r++) { acc[r] = 0.0; acc2[r] = 0.0; }
     for (uint c = lane; c < CH; c += TPR) {
       if (NC > 1 && NR > 1 && (!DUAL || NR <= 2)) {  // verify pass, several rows: each input slice read from LDS once serves all NR rows (and both matrices)
@@ -99,7 +100,7 @@ void main() {
           if (DUAL) { w2[r] = WLOAD(Q2, b); dv2[r] = float(D2.v[b]); }
         }
         for (uint col = 0; col < CPG; col++) {
-          float t[NR], t2[NR]; for (uint r = 0; r < NR; r++) { t[r] = 0.0; t2[r] = 0.0; }
+          precise float t[NR], t2[NR]; for (uint r = 0; r < NR; r++) { t[r] = 0.0; t2[r] = 0.0; }
 #if QT == 1
           for (uint cc = 0; cc < 4; cc++) {
             uint p = c * BS + 32 * cc, v = (col * XW + p / 4) / 4, xb = col * XD + p / 32; uvec4 x0 = xq4[v], x1 = xq4[v + 1];
