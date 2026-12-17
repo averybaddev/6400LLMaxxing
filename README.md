@@ -4,7 +4,7 @@ Vulkan compute engine for one GPU (Navi 24, 4 GB, 127 GB/s), measured against ll
 **Results: [`results/FINAL_REPORT.md`](results/FINAL_REPORT.md)** (plan: `PLAN.md`, step reports in `results/`).
 
 Faster than llama.cpp at equal quality on every test model for generation: +9% (Qwen3-4B Q4_K_M) to 2.8x (1-bit
-Bonsai-27B). Prompt processing is faster by 9% to 46% on all models except the tiny Qwen3.5-0.8B (4.5% slower). With
+Bonsai-27B). Prompt processing is faster by 9% to 46% on every test model (Gemma 4: +13% / +8%). With
 speculative decoding: up to 87 tok/s on summarization (llama.cpp's best mode: 52). Qwen3-8B Q3_K_S runs fully on the
 card at 33 tok/s (llama.cpp: 28).
 
@@ -63,11 +63,33 @@ positions), as KL divergence against F16 logits. Full method and raw data: [`res
 | Ternary-Bonsai-8B | Q2_0 | 48.8 -> **54.3** | 317 -> **409** | KLD vs llama.cpp 0.00021 |
 | Ministral-3-14B (speed-test quant) | Q1_0 | 18.7 -> **45.6** | 166 -> **240** | speed only |
 | Bonsai-27B (Qwen3.5 hybrid) | Q1_0 | 9.58 -> **27.0** | 78.0 -> **114** | KLD vs llama.cpp 0.00013, top-1 100% |
-| Qwen3.5-0.8B (hybrid) | Q4_K_M | 131.1 -> **189.4** | **3105** -> 2966 | KLD vs llama.cpp 0.0006 |
+| Qwen3.5-0.8B (hybrid) | Q4_K_M | 131.1 -> **189.4** | 3105 -> **3636** | KLD vs llama.cpp 0.0006 |
 
 `tools/check_all.sh` compares logits with llama.cpp on every model and every path (decode, prefill, verify, int8 KV).
 Bonsai-27B keeps full speed up to a 3072-token context with the f16 KV cache, or 6144 with the int8 one. llama.cpp needs
 `-ub 64` for its prefill (ub 512 resets the GPU).
+
+### Prompt speed, 2026-12-17 (prompt kernels for head dims 256 / 512 and DeltaNet)
+Same day, same card, tok/s. Ours: `ours pp`, median of 7 after a warm-up (Gemma int8 KV, ctx 4096). llama.cpp:
+`llama-bench -fa 1 -p 512,2048 -n 0 -r 5` on the RX 6400 only (Gemma `-ctk q8_0 -ctv q8_0`), the baseline build `cc063c9`
+and a newer one (`cd959bae9`).
+
+| | llama.cpp cc063c9 / newer | ours before | **ours now** |
+|---|---|---|---|
+| Gemma 4 E2B pp512 | 3328 / 3225 | 3007 | **3778** (+14% vs llama.cpp) |
+| Gemma 4 E2B pp2048 | 3332 / 3262 | 2396 | **3576** (+7%) |
+| Gemma 4 E4B pp512 | 1013 / 995 | 999 | **1092** (+8%) |
+| Gemma 4 E4B pp2048 | 1008 / 998 | 903 | **1062** (+5%) |
+| Qwen3.5-0.8B pp512 | 3112 / 2822 | 2933 | **3636** (+17%) |
+| Qwen3.5-0.8B pp2048 | 3031 / 2761 | 2521 | **3405** (+12%) |
+
+What changed: prompt attention is one flash-style dispatch per layer (`attn_pf`: the GQA group shares every K/V read,
+keys on a fixed 64-key grid, so a prompt cut into pieces still gives bit-identical logits) instead of the decode kernel
+over 16-row pieces; the DeltaNet recurrence runs barrier-free on 256 one-wave workgroups (`gdn_scan`, its per-token norms
+and gates done once in `gdn_prep`); the conv is token-parallel; Gemma's post-norms also write the next GEMM's int8 rows.
+Bonsai-27B pp512 114 -> 117. Decode speed unchanged. Quality: `tools/check_all.sh` sums of mean KL 0.2052 before and after
+(105 lines, only prefill lines move, both ways), multitest and pfsplit exact; `results/quality/check_all_2026-12-17_speed.txt`.
+A 4-token piece after a 3000-token prompt is ~2 ms slower than before (E2B 29.7 vs 27.9 ms); 16 tokens and up are faster.
 
 ### Speculative decoding (Qwen3-4B, 512 tokens)
 Greedy decoding gives exactly the same output as plain decoding (up to float near-ties). With sampling, the output keeps
@@ -111,10 +133,10 @@ n-gram speculation on the other models (ours only, plain -> speculative, tok/s, 
 ### Gemma 4 (Q4_0 QAT, int8 KV, tok/s; llama.cpp Vulkan with q8_0 KV + flash attention)
 | | prompt 512 | decode @512 | decode @4096 | server 1 / 4 / 5 users |
 |---|---|---|---|---|
-| E2B, llama.cpp | **3354** | 62.4 | 59.4 | 61.9 / 128.4 / 135.7 |
-| E2B, ours | 3077 | **70.0** | **64.4** | **72.6 / 195.7 / 232.5** |
+| E2B, llama.cpp | 3354 | 62.4 | 59.4 | 61.9 / 128.4 / 135.7 |
+| E2B, ours | **3778** | **70.0** | **64.4** | **72.6 / 195.7 / 232.5** |
 | E4B, llama.cpp | 1016 | 35.0 | 33.6 | 34.4 / 75.9 |
-| E4B, ours | 1013 | **38.3** | **37.2** | **38.9 / 103.4** |
+| E4B, ours | **1092** | **38.3** | **37.2** | **38.9 / 103.4** |
 
 Quality vs llama.cpp (same GGUF): E2B mean KL 0.001 over 84 positions and 0.0025 over 1604 (sliding window active), E4B
 0.0007, top-1 98-100%; our greedy continuations match llama.cpp's token for token (one near-tie on E2B).
@@ -169,11 +191,11 @@ build/native/engines/ours/ours-server serve <model.gguf> --port 8090    # OpenAI
 model for `gen` spec 2/3), `OURS_TEMP` / `OURS_TOP_P` / `OURS_TOP_K` / `OURS_MIN_P` / `OURS_SEED` (sampling for `gen`,
 default greedy). Other `OURS_*` variables in `ours.cpp` are for testing and tuning (e.g. `OURS_EXACT=1` with `check`:
 verify passes in the exact form, Gemma rows bit for bit decode; `OURS_LDUMP=file`: logits rows; `ours pfsplit <model> <n>
-<piece>`: a prompt in pieces gives the same last logits; `OURS_NOSHARED=1`: no drafts in shared passes).
+<piece>`: a prompt in pieces gives the same last logits, and the time of a short last piece; `OURS_NOSHARED=1`: no drafts in shared passes).
 
 ## Tools and results
 `tools/bench.py` (harness: cooldown, 5 reps, telemetry), `tools/spec_bench.py`, `tools/server_bench.py`, `tools/parallel_bench.py`,
-`tools/quality.py` (wikitext KLD gate), `tools/check_all.sh` (all models, all paths vs llama.cpp),
+`tools/quality.py` (wikitext KLD gate), `tools/check_all.sh` (all models, all paths vs llama.cpp; `OURS_BIN=` another build),
 `tools/tune_matvec.py` / `tools/tune_verify.py` (per-model launch shapes in `models/tune/`). What is in `results/`:
 [`results/README.md`](results/README.md).
 
