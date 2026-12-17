@@ -1,0 +1,24 @@
+#version 460
+#include "common.glsl"
+layout(constant_id = 0) const uint NVH = 16;  // value heads
+layout(constant_id = 1) const uint NKH = 16;  // key heads
+layout(local_size_x = 256) in;
+// Gated DeltaNet, prompt rows: the per-token, per-head scalars gdn_scan would otherwise redo in every lane, in place.
+// Row t (workgroup x): q, k L2-normalized per 128-dim head (q also / sqrt(128)); beta_raw -> sigmoid; alpha_raw -> decay
+// exp(softplus(alpha + dt_bias) * A). a0 conv out [T][C], a1 beta_raw [T][NVH] (alpha_raw at a1 + u2 floats), a2 params
+// [dt_bias NVH | A NVH | ..]; f0 = eps.
+void main() {
+  const uint KD = 128 * NKH, C = 2 * KD + 128 * NVH;
+  uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  V4 X = V4(pc.a0); F32 BA = F32(pc.a1), P = F32(pc.a2);
+  for (uint i = tid; i < 2 * KD / 4; i += 256) {  // one head = 32 lanes
+    vec4 v = X.v[t * (C / 4) + i];
+    v *= inversesqrt(subgroupClusteredAdd(dot(v, v), 32) + pc.f0) * (i < KD / 4 ? 0.08838834764831845 : 1.0);
+    X.v[t * (C / 4) + i] = v;
+  }
+  if (tid < NVH) {
+    float a = BA.v[pc.u2 + t * NVH + tid] + P.v[tid];
+    BA.v[pc.u2 + t * NVH + tid] = exp((a > 20.0 ? a : log(1.0 + exp(a))) * P.v[NVH + tid]);
+    BA.v[t * NVH + tid] = 1.0 / (1.0 + exp(-BA.v[t * NVH + tid]));
+  }
+}

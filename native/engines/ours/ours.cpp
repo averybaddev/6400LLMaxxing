@@ -575,7 +575,8 @@ struct Engine {
       } } P["attn_merge"] = pipe("attn_merge", {SPLITS, HD, hybrid});
     if (hybrid) {
       uint32_t mc = 96; P["attn_dec"] = pipe("attn_dec", {SPLITS, std::max(maxctx / SPLITS, mc), NH / NKV, mc, 2 * HD, 0, 0, 0, 0, kv8, 0, HD}, pgc());
-      P["gdn_conv"] = pipe("gdn_conv", {}); P["gdn_step"] = pipe("gdn_step", {NVH, NKH});
+      P["gdn_conv"] = pipe("gdn_conv", {}); P["gdn_step"] = pipe("gdn_step", {NVH, NKH}); P["gdn_scan"] = pipe("gdn_scan", {NVH, NKH}); P["gdn_prep"] = pipe("gdn_prep", {NVH, NKH});
+      P["attn_pf"] = pipe("attn_pf_" + std::to_string(HD), {NH / NKV, PFQB(HD), 2 * HD, 1, 64 * PFW(HD), 0, 0, 0, 0, kv8, 0, HD, 0}, pgc());
     } P["argmax"] = pipe("argmax", {}); P["checksum"] = pipe("checksum", {});
   }
   void pipelines_gemma() {
@@ -590,6 +591,7 @@ struct Engine {
         P["attn_g_" + h + x] = pipe("attn_g_" + std::to_string(hd), {SPLITS, std::max(maxctx / SPLITS, mc), G, mc, 0, 0, 0, 0, 0, kv8, 0, hd, sw ? SWA : 0u}, pgc(m));
       }
       P["attn_merge_" + h] = pipe("attn_merge", {SPLITS, hd, false});
+      P["attn_pf_" + h] = pipe("attn_pf_" + std::to_string(hd), {G, PFQB(hd), hd, 0, 64 * PFW(hd), 0, 0, 0, 0, kv8, 0, hd, sw ? SWA : 0u}, pgc());
     }
     P["embed_m"] = pipe("embed", {D, 1}, pgc(true)); P["embed_ple_m"] = pipe("embed", {NL * PLD, 1}, pgc(true));
     P["norm_add"] = pipe("norm_add", {D}); P["ple_comb"] = pipe("ple_comb", {}); P["softcap"] = pipe("softcap", {});
@@ -794,6 +796,8 @@ struct Engine {
 
   // ---- Prefill (Step 3): the prompt in micro-batches of up to UB tokens, int8 GEMMs ----
   static constexpr uint32_t UB = 512, LOGROWS = 64;
+  uint32_t PFW(uint32_t hd) const { const char* e = getenv(hd == 512 ? "OURS_PFW512" : "OURS_PFW"); return e ? atoi(e) : 2; }  // attn_pf: waves per workgroup
+  uint32_t PFQB(uint32_t hd) const { const char* e = getenv(hd == 512 ? "OURS_PFQB512" : "OURS_PFQB"); return e ? atoi(e) : std::max(1u, (hd == 512 ? 8 : 16) / (NH / NKV)); }  // attn_pf: queries per workgroup (rows: 16, head dim 512: 8)
   uint32_t gtm = getenv("OURS_GTILE") ? getenv("OURS_GTILE")[0] - '0' : 4, gtn = getenv("OURS_GTILE") ? getenv("OURS_GTILE")[2] - '0' : 4;  // GEMM micro-tile, e.g. 4x8  // LOGROWS: rows per all-logits slice (check / kld)
   Buf pf{}, pfl{}; uint64_t PB = 0, PX = 0, PS16, PQ8, PD8, PS8, PQ, PK, PV, PATT, PG, PU, PLOG;
   VkCommandPool ppool = VK_NULL_HANDLE; VkCommandBuffer pcb; std::vector<VkCommandBuffer> pcbs; uint32_t pci = 0;
@@ -827,9 +831,9 @@ struct Engine {
   }
   static std::string gk(const Mat& m, bool add) { return std::string("gemm_") + ty(m.type) + std::to_string(m.K) + (add ? "a" : "w"); }
   static std::string qk(uint32_t K, uint32_t mode) { return "quant" + std::to_string(K) + "_" + std::to_string(mode); }
-  void quant(uint32_t K, uint32_t mode, uint64_t in, uint64_t b, uint32_t T, bool s16 = false, uint32_t bstride = 0, uint64_t fout = 0) {  // s16: also per-16 sums (T <= VMAX); fout: also the float rows
+  void quant(uint32_t K, uint32_t mode, uint64_t in, uint64_t b, uint32_t T, bool s16 = false, uint32_t bstride = 0, uint64_t fout = 0, uint64_t a8 = 0) {  // s16: also per-16 sums (T <= VMAX); fout: also the float rows; a8: mode 4's norm weight
     if (!P.count(qk(K, mode))) P[qk(K, mode)] = pipe("quant_rows", {K, mode});
-    PC p{}; p.a[0] = in; p.a[1] = b; p.a[2] = PQ8; p.a[3] = PD8; p.a[4] = PS8; p.a[5] = s16 ? PS16 : 0; p.a[6] = fout; p.u0 = bstride; p.f0 = eps; dispatch(qk(K, mode), T, p);
+    PC p{}; p.a[0] = in; p.a[1] = b; p.a[2] = PQ8; p.a[3] = PD8; p.a[4] = PS8; p.a[5] = s16 ? PS16 : 0; p.a[6] = fout; p.a[8] = a8; p.u0 = bstride; p.f0 = eps; dispatch(qk(K, mode), T, p);
   }
   void gemm(const Mat& m, bool add, uint32_t T, uint64_t out, uint32_t ldo) {
     if (!P.count(gk(m, add))) P[gk(m, add)] = pipe(std::string("gemm_") + ty(m.type) + "_" + std::to_string(gtm) + "x" + std::to_string(gtn), {m.K, (uint32_t)add});
@@ -942,8 +946,9 @@ struct Engine {
         PC c{}; c.a[0] = PG; c.a[1] = y.conv_w; c.a[2] = convst.addr + (uint64_t)y.li * CD * 3 * 4; c.a[3] = PU; c.u0 = CD; c.u1 = T;
         dispatch("gdn_conv", (CD + 255) / 256, c); barrier();
         PC st{}; st.a[0] = PU; st.a[1] = PB; st.a[2] = y.gp; st.a[3] = PQ; st.a[4] = ssm.addr + (uint64_t)y.li * NVH * 128 * 128 * 4; st.a[5] = PATT; st.u0 = T; st.u2 = UB * NVH; st.f0 = eps;
-        dispatch("gdn_step", NVH, st); barrier();
-        quant(VD, 0, PATT, 0, T); barrier();
+        dispatch("gdn_prep", T, st); barrier();
+        dispatch("gdn_scan", NVH * 16, st); barrier();  // 16 waves per head, 8 columns each
+        quant(VD, 4, PATT, PQ, T, false, 0, 0, y.gp + 2 * NVH * 4); barrier();  // gated RMS norm, then int8
         gemm(y.sout, true, T, PX, D); barrier();
         quant(D, 1, PX, y.ffn_norm, T); barrier();
         gemm(y.gate, false, T, PG, F); gemm(y.up, false, T, PU, F); barrier();
@@ -956,14 +961,9 @@ struct Engine {
       PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = kv.addr + (2 * y.li) * kvl; r.a[6] = kv.addr + (2 * y.li + 1) * kvl;
       r.a[8] = rope_a; r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = (neox ? 1 : 0) | (qknorm ? 2 : 0); r.f0 = eps; r.f1 = rope_mscale;
       dispatch("qk_rope", NH + 2 * NKV, r, T); barrier();
-      if (hybrid) {  // shortcut: decode attention over VMAX-row chunks (each row reads its whole prefix); a head-dim-256 prefill kernel would be faster
-        for (uint32_t c0 = 0; c0 < T; c0 += VMAX) {
-          uint32_t rows = std::min(VMAX, T - c0);
-          PC a{}; a.a[0] = PQ + (uint64_t)c0 * QW * 4; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT + (uint64_t)c0 * NH * HD * 4;
-          a.a[6] = a.a[0]; a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = c0;
-          dispatch("attn_dec", NKV * SPLITS, a, rows); barrier();
-          dispatch("attn_merge", NH, a, rows); barrier();
-        }
+      if (hybrid) {  // gated attention, head dim 256
+        PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = NCELL; a.u1 = NH; a.u2 = T; a.f1 = 0.0625f;
+        dispatch("attn_pf", NKV, a, (T + PFQB(HD) - 1) / PFQB(HD)); barrier();
       } else {
         PC a{}; a.a[0] = PQ; a.a[1] = r.a[5]; a.a[2] = r.a[6]; a.a[5] = PATT; a.u0 = NCELL; a.u1 = NH; a.u2 = T;
         dispatch("attn_prefill", NKV, a, (T + 3) / 4); barrier();
@@ -1020,13 +1020,8 @@ struct Engine {
       PC r{}; r.a[0] = PQ; r.a[1] = PK; r.a[2] = PV; r.a[3] = y.q_norm; r.a[4] = y.k_norm; r.a[5] = y.kk; r.a[6] = y.vv;
       r.a[8] = y.swa ? rope_s : rope_a; r.u0 = NCELL; r.u1 = NH; r.u2 = NKV; r.u3 = 1 | 2 | 4; r.f0 = eps; r.f1 = 1.0f;
       dispatch("qk_rope_" + h, y.haskv ? NH + 2 * NKV : NH, r, T); barrier();
-      // shortcut: decode attention over VMAX-row pieces (each row reads its own window / prefix); a flash prefill kernel for head dims 256 / 512 would be faster
-      for (uint32_t c0 = 0; c0 < T; c0 += VMAX) {
-        PC a{}; a.a[0] = PQ + (uint64_t)c0 * QD * 4; a.a[1] = y.kk; a.a[2] = y.vv; a.a[3] = opart; a.a[4] = mlpart; a.a[5] = PATT + (uint64_t)c0 * QD * 4;
-        a.u0 = NCELL; a.u1 = NH; a.u2 = NKV; a.u3 = c0;
-        dispatch("attn_g_" + h, NKV * SPLITS, a, std::min(VMAX, T - c0)); barrier();
-        dispatch("attn_merge_" + h, NH, a, std::min(VMAX, T - c0)); barrier();
-      }
+      { PC a{}; a.a[0] = PQ; a.a[1] = y.kk; a.a[2] = y.vv; a.a[5] = PATT; a.u0 = NCELL; a.u1 = NH; a.u2 = T; a.f1 = 1.0f;
+        dispatch("attn_pf_" + h, NKV, a, (T + PFQB(y.hd) - 1) / PFQB(y.hd)); barrier(); }
       quant(QD, 0, PATT, 0, T); barrier();
       gemm(y.o, false, T, PT, D); barrier();
       norm_add(PT, y.post_attn, 0, T); barrier();
@@ -2261,10 +2256,11 @@ int main(int argc, char** argv) {
     // tokens (piece > n: the prompt minus its last piece - n tokens, then those: a cached prefix + a short new part)
     const uint32_t n = atoi(argv[3]), pc = atoi(argv[4]); std::vector<int32_t> toks(n); for (uint32_t i = 0; i < n; i++) toks[i] = (i * 7919u + 13u) % (e.NV - 1000);
     e.prefill(toks.data(), n, 0); std::vector<float> a(e.logits_now(), e.logits_now() + e.NV); const uint32_t ta = e.state[0];
-    if (pc > n) { const uint32_t t = pc - n; e.prefill(toks.data(), n - t, 0, false); e.prefill(toks.data() + n - t, t, n - t, true); }
+    double ts = 0;  // time of the short tail piece (piece > n)
+    if (pc > n) { const uint32_t t = pc - n; e.prefill(toks.data(), n - t, 0, false); ts = now(); e.prefill(toks.data() + n - t, t, n - t, true); ts = now() - ts; }
     else for (uint32_t c = 0; c < n; c += pc) e.prefill(toks.data() + c, std::min(pc, n - c), c, c + pc >= n);
     const float* b = e.logits_now(); double md = 0; for (uint32_t v = 0; v < e.NV; v++) md = std::max(md, (double)fabs(a[v] - b[v]));
-    printf("{\"n\": %u, \"piece\": %u, \"identical\": %s, \"max_abs_diff\": %.6g, \"pick\": [%u, %u]}\n", n, pc, md == 0 ? "true" : "false", md, ta, e.state[0]);
+    printf("{\"n\": %u, \"piece\": %u, \"identical\": %s, \"max_abs_diff\": %.6g, \"pick\": [%u, %u], \"tail_s\": %.4f}\n", n, pc, md == 0 ? "true" : "false", md, ta, e.state[0], ts);
   } else if (cmd == "tfcheck") {  // ours tfcheck <model> <prompt.tok> <gen.tok>: is every generated token the plain decode step's
     // pick? (speculative output differs only where the batched verify numerics break a near-tie: small margins)
     auto rd = [&](const char* fn) { std::vector<int32_t> v; FILE* f = fopen(fn, "r"); if (!f) die("no token file"); int t; while (fscanf(f, "%d", &t) == 1) v.push_back(t); fclose(f); return v; };

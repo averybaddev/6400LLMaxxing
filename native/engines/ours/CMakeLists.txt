@@ -1,5 +1,5 @@
 set(SPV)
-foreach(s matvec_q4k matvec_q6k embed qk_rope attn_split attn_merge add_partials argmax checksum quant_rows attn_prefill attn_dec gdn_conv gdn_step norm_add ple_comb softcap)
+foreach(s matvec_q4k matvec_q6k embed qk_rope attn_split attn_merge add_partials argmax checksum quant_rows attn_prefill attn_dec gdn_conv gdn_step gdn_prep gdn_scan norm_add ple_comb softcap)
   set(out ${CMAKE_CURRENT_BINARY_DIR}/shaders/${s}.spv)
   file(GLOB inc ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.glsl)
   add_custom_command(OUTPUT ${out}
@@ -57,6 +57,12 @@ foreach(q q4k:4 q6k:6 q3k:3 q10:1 q20:2 q40:5 q80:8 q5k:7)
 endforeach()
 # Gemma 4 decode attention, per head dim (subgroup cluster sizes are compile-time)
 foreach(kh 256 512)
+  set(out ${CMAKE_CURRENT_BINARY_DIR}/shaders/attn_pf_${kh}.spv)  # prompt attention (Gemma 4, Qwen3.5)
+  add_custom_command(OUTPUT ${out}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders
+    COMMAND glslc --target-env=vulkan1.3 -O -DKH=${kh} ${CMAKE_CURRENT_SOURCE_DIR}/shaders/attn_pf.comp -o ${out}
+    DEPENDS shaders/attn_pf.comp ${inc})
+  list(APPEND SPV ${out})
   set(out ${CMAKE_CURRENT_BINARY_DIR}/shaders/attn_g_${kh}.spv)
   add_custom_command(OUTPUT ${out}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders

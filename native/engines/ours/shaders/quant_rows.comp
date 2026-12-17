@@ -2,7 +2,8 @@
 #include "common.glsl"
 // Prefill: turns float activation rows into int8 rows for the GEMM (per 32 values: scale = absmax / 127, like llama.cpp's q8_1).
 // One workgroup per row t. MODE 0: plain; 1: RMSNorm * weight first; 2: silu(a) * b first (the FFN gate/up product);
-// 3: gelu(a) * b (tanh form, as ggml), b rows u0 floats apart when u0 != 0 (Gemma 4's per-layer input slices).
+// 3: gelu(a) * b (tanh form, as ggml), b rows u0 floats apart when u0 != 0 (Gemma 4's per-layer input slices);
+// 4: Gated DeltaNet output: RMSNorm per 128 values (one head = 32 lanes) * weight a8 [128] * silu(b) (b = z rows [T][K]).
 // a0 = input rows f32 [T][K], a1 = norm weight [K] (mode 1) or b rows [T][K] (mode 2),
 // a2 = out int8 [T][K] (4 per uint), a3 = out scale [T][K/32], a4 = out scale * sum of the 32 int8 values [T][K/32]. f0 = eps.
 // a5 != 0: also scale * sum per 16 values [T][K/16] (the matvec kernels' int8 input, see load_x PRE).
@@ -28,6 +29,7 @@ void main() {
     vec4 v = X.v[r4 + i];
     if (MODE == 1) v *= sc * B.v[i];
     if (MODE == 2) v = v / (1.0 + exp(-v)) * B.v[r4 + i];
+    if (MODE == 4) { vec4 z = B.v[r4 + i]; v *= inversesqrt(subgroupClusteredAdd(dot(v, v), 32) / 128.0 + pc.f0) * V4(pc.a8).v[i % 32u] * z / (1.0 + exp(-z)); }
     if (MODE == 3) v = 0.5 * v * (1.0 + tanh(clamp(0.7978845608028654 * (v + 0.044715 * v * v * v), -15.0, 15.0))) * B.v[(pc.u0 != 0u ? t * (pc.u0 / 4u) : r4) + i];
     if (pc.a6 != 0ul) V4(pc.a6).v[r4 + i] = v;
     vec4 a = abs(v);

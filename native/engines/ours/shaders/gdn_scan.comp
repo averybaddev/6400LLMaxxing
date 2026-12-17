@@ -1,0 +1,32 @@
+#version 460
+#include "common.glsl"
+layout(constant_id = 0) const uint NVH = 16;  // value heads
+layout(constant_id = 1) const uint NKH = 16;  // key heads: value head h reads q/k of key head h % NKH (as ggml does)
+const uint LPC = 8;  // lanes per state column (4 and 16 measured slower)
+layout(local_size_x = 64) in;
+// Gated DeltaNet recurrence for prompts (gdn_step's math after gdn_prep, no barriers): one wave holds COLS = 64 / LPC state columns j of
+// one value head; the LPC lanes of a column keep its 128 / LPC rows i = 4 (sub + LPC m) + e in registers, and sums over i
+// are clustered adds. Workgroup x = h * (128 / COLS) + column block. Writes the raw o (gated RMS norm: quant_rows MODE 4).
+// a0 conv out [T][C] (q, k normalized), a1 beta [T][NVH] (decay at a1 + u2 floats), a4 state, a5 out [T][128 * NVH]; u0 = T.
+const uint COLS = 64 / LPC, RPL = 128 / LPC, M4 = RPL / 4;
+void main() {
+  const uint KD = 128 * NKH, VD = 128 * NVH, C = 2 * KD + VD, NB = 128 / COLS;
+  uint lane = gl_LocalInvocationID.x, h = gl_WorkGroupID.x / NB, j = (gl_WorkGroupID.x % NB) * COLS + lane / LPC, sub = lane % LPC, kh = h % NKH;
+  F32 St = F32(pc.a4), O = F32(pc.a5);
+  vec4 s[M4];
+  for (uint m = 0; m < M4; m++) for (uint e = 0; e < 4; e++) s[m][e] = St.v[(h * 128 + 4 * (sub + LPC * m) + e) * 128 + j];
+  uint qi = kh * 32 + sub, vi = 2 * KD + h * 128 + j;
+  for (uint t = 0; t < pc.u0; t++) {
+    // per-token base addresses are uniform (scalar), so the loads take a scalar base + a per-lane offset
+    V4 Xt4 = V4(pc.a0 + uint64_t(t) * (C * 4)); F32 Xt = F32(pc.a0 + uint64_t(t) * (C * 4)), Bt = F32(pc.a1 + uint64_t(t) * (NVH * 4));
+    vec4 q[M4], k[M4], acc = vec4(0), acc2 = vec4(0);
+    for (uint m = 0; m < M4; m++) { q[m] = Xt4.v[qi + LPC * m]; k[m] = Xt4.v[qi + KD / 4 + LPC * m]; }
+    float v = Xt.v[vi], decay = Bt.v[pc.u2 + h], beta = Bt.v[h];
+    for (uint m = 0; m < M4; m++) { s[m] *= decay; acc += s[m] * k[m]; }  // vec4 partial sums: four independent chains
+    float delta = (v - subgroupClusteredAdd(acc.x + acc.y + acc.z + acc.w, LPC)) * beta;
+    for (uint m = 0; m < M4; m++) { s[m] += k[m] * delta; acc2 += s[m] * q[m]; }
+    float o = subgroupClusteredAdd(acc2.x + acc2.y + acc2.z + acc2.w, LPC);
+    if (sub == 0u) O.v[t * VD + h * 128 + j] = o;
+  }
+  for (uint m = 0; m < M4; m++) for (uint e = 0; e < 4; e++) St.v[(h * 128 + 4 * (sub + LPC * m) + e) * 128 + j] = s[m][e];
+}

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Regression check on every test model: logits vs llama.cpp (72-ish positions) through decode, prefill and verify passes.
 cd "$(dirname "$0")/.."
-O=build/native/engines/ours/ours; R=~/models/ref
+O=${OURS_BIN:-build/native/engines/ours/ours}; R=~/models/ref  # OURS_BIN: another build
 MODES=("" "OURS_KV8=1" "OURS_PREFILL=72" "OURS_VERIFY=2" "OURS_VERIFY=4" "OURS_VERIFY=8" "OURS_KV8=1 OURS_VERIFY=4")
 check() {  # model ref [env...]
   local m=$1 r=$2; shift 2

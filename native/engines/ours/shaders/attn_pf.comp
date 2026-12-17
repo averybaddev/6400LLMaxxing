@@ -1,0 +1,146 @@
+#version 460
+#include "common.glsl"
+#include "kv.glsl"
+// Prompt attention for head dim KH = 256 / 512 (Gemma 4, Qwen3.5): attn_prefill's flash scheme with the GQA group folded
+// in. Workgroup = (KV head, QB consecutive queries); its R = QB * G rows (query, head) share every K/V read. Keys in chunks
+// of 64 on the absolute grid, chunk c to wave c % NWV; the waves' partial results merge in LDS in wave order, so a row's
+// result does not depend on how the prompt is cut (pfsplit) while short pieces still keep NWV waves busy. One key per lane:
+//   scores: lane = key, R dot products against the rows' q (packed halves in LDS, read as broadcasts), fp16 within 32 dims;
+//   online softmax per row with subgroup max / sum; p to LDS;
+//   P.V: lane = 2 DP of the KH output dims, all R rows, fp16 within a chunk, fp32 across chunks.
+// Causal, and the last WIN positions only when WIN > 0 (sliding window). a0 = q [T][NH][QS] f32 after RoPE, a1 / a2 = K / V
+// cache (this layer), a5 = out [T][NH][KH]; a7 = state ([1] = position of row 0); u0 = pool cells, u1 = NH, u2 = T,
+// f1 = score scale (folded into q). GATED (Qwen3.5): out *= sigmoid(gate), gate = q row + KH.
+#ifndef KH
+#define KH 256
+#endif
+layout(constant_id = 0) const uint G = 8;          // query heads per KV head
+layout(constant_id = 1) const uint QB = 2;         // queries per workgroup
+layout(constant_id = 2) const uint QS = 256;       // q floats per head
+layout(constant_id = 3) const bool GATED = false;
+layout(constant_id = 12) const uint WIN = 0;
+layout(local_size_x_id = 4) in;                    // NWV waves of 64
+const uint NWV = gl_WorkGroupSize.x / 64, R = QB * G, P8 = KH / 8, NW = KH / 256;  // NW: V words per lane (int8; f16: 2 NW)
+// LDS: q rows as packed halves [R][P8], then each wave's p [NWV][R][16] (as uint bits); after the loop, the merge buffer
+// [R][KH / 4] (o pairs) over both
+const uint QHN = R * P8, LDSA = QHN + NWV * R * 16, LDSB = R * KH / 4;
+shared uvec4 lds[LDSA > LDSB ? LDSA : LDSB];
+shared vec2 mlw[NWV][R];
+// int8 -> f16 without converts: (byte ^ 0x80) | 0x6400 is the half 1152 + b. Word w gives the pairs (b0, b2) and (b1, b3).
+f16vec2 i8lo(uint w, f16vec2 sc) { return (unpackFloat2x16((w & 0x00FF00FFu) ^ 0x64806480u) - f16vec2(1152.0)) * sc; }
+f16vec2 i8hi(uint w, f16vec2 sc) { return (unpackFloat2x16(((w >> 8) & 0x00FF00FFu) ^ 0x64806480u) - f16vec2(1152.0)) * sc; }
+// K dims 32 sp .. 32 sp + 31 of a row, raw (KV8: 2 uvec4 of int8 + the f16 scale; f16: 4 uvec4), then as packed pairs (KV8:
+// (d0, d2) (d1, d3) per 4 dims, as q in qh). Split so the next piece's loads are in flight during this piece's math.
+void kraw(uint row, uint sp, out uvec4 w[4], out float16_t sc) {
+  if (KV8) { w[0] = U4(pc.a1).v[row * (KH / 16) + 2 * sp]; w[1] = U4(pc.a1).v[row * (KH / 16) + 2 * sp + 1]; w[2] = w[3] = uvec4(0);
+             sc = F16(pc.a1 + uint64_t(pc.u1 / G) * pc.u0 * KH).v[row * (KH / 32) + sp]; }
+  else { for (uint u = 0; u < 4; u++) w[u] = U4(pc.a1).v[row * (KH / 8) + 4 * sp + u]; sc = float16_t(1.0); }
+}
+void kconv(uvec4 w[4], float16_t s, out uvec4 kw[4]) {
+  if (!KV8) { kw = w; return; }
+  f16vec2 sc = f16vec2(s);
+  for (uint u = 0; u < 4; u++) { uvec2 x = (u & 1u) == 0u ? w[u / 2].xy : w[u / 2].zw;
+    kw[u] = uvec4(packFloat2x16(i8lo(x.x, sc)), packFloat2x16(i8hi(x.x, sc)), packFloat2x16(i8lo(x.y, sc)), packFloat2x16(i8hi(x.y, sc))); }
+}
+void main() {
+  uint kvh = gl_WorkGroupID.x, t0 = gl_WorkGroupID.y * QB, lane = gl_SubgroupInvocationID, w = gl_SubgroupID, NH = pc.u1, T = pc.u2, NKVH = NH / G;
+  uint p0 = U32(pc.a7).v[1], sl = st_slot(0), psb = QHN + w * R * 16;
+  for (uint i = gl_LocalInvocationID.x; i < R * P8; i += gl_WorkGroupSize.x) {
+    uint r = i / P8, c = i % P8, q = min(t0 + r / G, T - 1u), base = ((q * NH + kvh * G + r % G) * QS) / 4 + 2 * c;
+    vec4 a = V4(pc.a0).v[base] * pc.f1, b = V4(pc.a0).v[base + 1] * pc.f1;
+    lds[r * P8 + c] = KV8 ? uvec4(packHalf2x16(a.xz), packHalf2x16(a.yw), packHalf2x16(b.xz), packHalf2x16(b.yw))
+                   : uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+  }
+  barrier();
+  uint first = p0 + t0, ks1 = p0 + min(t0 + QB, T), ks0 = WIN > 0 && first + 1u > WIN ? (first + 1u - WIN) & ~63u : 0u;
+  const uint NP = 2 * NW;  // dim pairs per lane
+  float m[R], l[R]; vec2 o[R][NP];
+  for (uint r = 0; r < R; r++) { m[r] = -1e30; l[r] = 0.0; for (uint d = 0; d < NP; d++) o[r][d] = vec2(0); }
+  for (uint c0 = ks0 + 64 * ((w + NWV - (ks0 >> 6) % NWV) % NWV); c0 < ks1; c0 += 64 * NWV) {
+    // a 64-key chunk lies in one KV page (pages of 2^PGB >= 64 positions): one page-table read per chunk
+    uint key = c0 + lane, last = ks1 - 1u - c0, cb = kvh * pc.u0 + cell(sl, c0), krow = cb + min(lane, last);
+    float s[R];
+    for (uint r = 0; r < R; r++) s[r] = 0.0;
+    uvec4 kr[4], kn[4]; float16_t ksc, ksn;
+    kraw(krow, 0, kr, ksc);
+    for (uint sp = 0; sp < KH / 32; sp++) {  // 32 dims at a time
+      uvec4 kw[4];
+      if (sp + 1 < KH / 32) kraw(krow, sp + 1, kn, ksn);
+      kconv(kr, ksc, kw); kr = kn; ksc = ksn;
+      for (uint r = 0; r < R; r++) {
+        f16vec2 acc = f16vec2(0.0);
+        for (uint u = 0; u < 4; u++) {
+          uvec4 qq = lds[r * P8 + 4 * sp + u];
+          acc = fma(unpackFloat2x16(kw[u].x), unpackFloat2x16(qq.x), acc); acc = fma(unpackFloat2x16(kw[u].y), unpackFloat2x16(qq.y), acc);
+          acc = fma(unpackFloat2x16(kw[u].z), unpackFloat2x16(qq.z), acc); acc = fma(unpackFloat2x16(kw[u].w), unpackFloat2x16(qq.w), acc);
+        }
+        s[r] += float(acc.x) + float(acc.y);
+      }
+    }
+    for (uint r = 0; r < R; r++) {
+      uint pos = first + r / G;
+      bool ok = key <= pos && (WIN == 0 || key + WIN > pos);
+      float sv = ok ? s[r] : -1e30;
+      float mx = max(m[r], subgroupMax(sv));
+      float p = ok ? exp(sv - mx) : 0.0, a = exp(m[r] - mx);  // a row with no key yet keeps m = -1e30: a = 1, p = 0
+      l[r] = l[r] * a + subgroupAdd(p); m[r] = mx;
+      for (uint d = 0; d < NP; d++) o[r][d] *= a;
+      lds[psb + r * 16 + lane / 4][lane % 4] = floatBitsToUint(p);
+    }
+    subgroupMemoryBarrierShared(); subgroupBarrier();
+    uint cnt = min(64u, ks1 - c0);
+    f16vec2 oh[R][NP];
+    for (uint r = 0; r < R; r++) for (uint d = 0; d < NP; d++) oh[r][d] = f16vec2(0.0);
+    for (uint k4 = 0; k4 < cnt; k4 += 4) {
+      f16vec2 v[4][NP];  // lane's dims 2 NP lane .. (KV8: per word the pairs (d0, d2), (d1, d3))
+      for (uint j = 0; j < 4; j++) {
+        uint vr = cb + min(k4 + j, last);
+        if (KV8) {
+          f16vec2 sc = f16vec2(F16(pc.a2 + uint64_t(NKVH) * pc.u0 * KH).v[vr * (KH / 32) + lane * NP / 16]);
+          for (uint u = 0; u < NW; u++) { uint w = U32(pc.a2).v[vr * (KH / 4) + lane * NW + u]; v[j][2 * u] = i8lo(w, sc); v[j][2 * u + 1] = i8hi(w, sc); }
+        } else for (uint d = 0; d < NP; d++) v[j][d] = unpackFloat2x16(U32(pc.a2).v[vr * (KH / 2) + lane * NP + d]);
+      }
+      for (uint r = 0; r < R; r++) {
+        f16vec4 pp = f16vec4(uintBitsToFloat(lds[psb + r * 16 + k4 / 4]));
+        for (uint d = 0; d < NP; d++) {
+          oh[r][d] = fma(f16vec2(pp.x), v[0][d], oh[r][d]); oh[r][d] = fma(f16vec2(pp.y), v[1][d], oh[r][d]);
+          oh[r][d] = fma(f16vec2(pp.z), v[2][d], oh[r][d]); oh[r][d] = fma(f16vec2(pp.w), v[3][d], oh[r][d]);
+        }
+      }
+    }
+    for (uint r = 0; r < R; r++) for (uint d = 0; d < NP; d++) o[r][d] += vec2(oh[r][d]);
+    subgroupMemoryBarrierShared(); subgroupBarrier();
+  }
+  // merge: weights exp(m_w - M) from every wave's (m, l); o summed through LDS in wave order (the last wave writes out)
+  if (lane == 0u) for (uint r = 0; r < R; r++) mlw[w][r] = vec2(m[r], l[r]);
+  barrier();
+  float L[R];
+  for (uint r = 0; r < R; r++) {
+    float M = mlw[0][r].x; for (uint u = 1; u < NWV; u++) M = max(M, mlw[u][r].x);
+    L[r] = 0.0; for (uint u = 0; u < NWV; u++) L[r] += exp(mlw[u][r].x - M) * mlw[u][r].y;
+    float a = exp(m[r] - M); for (uint d = 0; d < NP; d++) o[r][d] *= a;
+  }
+  for (uint u = 0; u + 1 < NWV; u++) {
+    if (w == u) for (uint r = 0; r < R; r++) for (uint d = 0; d < NP; d++) {
+      uint e = r * (KH / 2) + lane * NP + d; vec2 x = o[r][d];
+      if (u > 0) x += (e & 1u) == 0u ? uintBitsToFloat(lds[e >> 1].xy) : uintBitsToFloat(lds[e >> 1].zw);
+      if ((e & 1u) == 0u) lds[e >> 1].xy = floatBitsToUint(x); else lds[e >> 1].zw = floatBitsToUint(x);
+    }
+    barrier();
+  }
+  if (w != NWV - 1) return;
+  if (NWV > 1) for (uint r = 0; r < R; r++) for (uint d = 0; d < NP; d++) {
+    uint e = r * (KH / 2) + lane * NP + d; o[r][d] += (e & 1u) == 0u ? uintBitsToFloat(lds[e >> 1].xy) : uintBitsToFloat(lds[e >> 1].zw);
+  }
+  F32 O = F32(pc.a5), Q = F32(pc.a0);
+  for (uint r = 0; r < R; r++) {
+    uint q = t0 + r / G, h = kvh * G + r % G;
+    if (q >= T) continue;
+    for (uint d = 0; d < NP; d++) {
+      // pair d holds dims (a, a + e): KV8 (4 (d / 2) + d % 2, +2), f16 (2 d, +1)
+      uint dim = 2 * NP * lane + (KV8 ? 4 * (d / 2) + d % 2 : 2 * d), e = KV8 ? 2u : 1u; vec2 y = o[r][d] / L[r];
+      if (GATED) { uint g = (q * NH + h) * QS + KH + dim; y /= 1.0 + exp(-vec2(Q.v[g], Q.v[g + e])); }
+      O.v[(q * NH + h) * KH + dim] = y.x; O.v[(q * NH + h) * KH + dim + e] = y.y;
+    }
+  }
+}
