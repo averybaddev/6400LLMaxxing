@@ -4,7 +4,7 @@ Vulkan compute engine for one GPU (Navi 24, 4 GB, 127 GB/s), measured against ll
 **Results: [`results/FINAL_REPORT.md`](results/FINAL_REPORT.md)** (plan: `PLAN.md`, step reports in `results/`).
 
 Faster than llama.cpp at equal quality on every test model for generation: +9% (Qwen3-4B Q4_K_M) to 2.8x (1-bit
-Bonsai-27B). Prompt processing is faster by 9% to 46% on every test model (Gemma 4: +13% / +8%). With
+Bonsai-27B). Prompt processing is faster on every test model: +8% (Gemma 4 E4B) to +46% (same-day llama.cpp; Gemma 4 E2B +14%). With
 speculative decoding: up to 87 tok/s on summarization (llama.cpp's best mode: 52). Qwen3-8B Q3_K_S runs fully on the
 card at 33 tok/s (llama.cpp: 28).
 
@@ -62,7 +62,7 @@ positions), as KL divergence against F16 logits. Full method and raw data: [`res
 | Bonsai-8B | Q1_0 | 32.7 -> **87.5** | 289 -> **411** | KLD vs llama.cpp 0.00027 |
 | Ternary-Bonsai-8B | Q2_0 | 48.8 -> **54.3** | 317 -> **409** | KLD vs llama.cpp 0.00021 |
 | Ministral-3-14B (speed-test quant) | Q1_0 | 18.7 -> **45.6** | 166 -> **240** | speed only |
-| Bonsai-27B (Qwen3.5 hybrid) | Q1_0 | 9.58 -> **27.0** | 78.0 -> **114** | KLD vs llama.cpp 0.00013, top-1 100% |
+| Bonsai-27B (Qwen3.5 hybrid) | Q1_0 | 9.58 -> **27.0** | 78.0 -> **117** | KLD vs llama.cpp 0.00013, top-1 100% |
 | Qwen3.5-0.8B (hybrid) | Q4_K_M | 131.1 -> **189.4** | 3105 -> **3636** | KLD vs llama.cpp 0.0006 |
 
 `tools/check_all.sh` compares logits with llama.cpp on every model and every path (decode, prefill, verify, int8 KV).
